@@ -523,7 +523,7 @@ export function placeTrees(city: CityFile, terrain: Terrain | null, decks?: Deck
         const outside = Math.abs(h.d - (h.bl + h.br) / 2) - (h.br - h.bl) / 2 - BARRIER_WIDTH;
         // small enough to stay beside the deck, or (for elevated decks) low enough to stay under it
         const beside = (outside - 0.3) / CROWN_R;
-        const under = h.y - GIRDER_DEPTH - ground > 4 ? (h.y - GIRDER_DEPTH - ground - 0.4) / CROWN_TOP : 0;
+        const under = h.yMin - GIRDER_DEPTH - ground > 4 ? (h.yMin - GIRDER_DEPTH - ground - 0.4) / CROWN_TOP : 0;
         if (outside < 0.4 && under <= 0) fit = 0;
         else fit = Math.min(fit, Math.max(beside, under));
       }

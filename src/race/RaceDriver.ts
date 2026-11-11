@@ -1,8 +1,10 @@
 /**
  * AI race driver for the full vehicle model. It follows the race line with
- * pure pursuit, picks the lane with the most room ahead (overtaking traffic
- * and rivals), brakes for corners from the road's curvature — speed limits do
- * not apply in a race — and keeps a short gap to whatever is in front.
+ * pure pursuit, picks the lane in which it expects to make the most progress
+ * (overtaking traffic and rivals), brakes for corners from the road's
+ * curvature — speed limits do not apply in a race — and keeps a short gap to
+ * whatever is in front. A driving style sets how readily it changes lanes and
+ * whether it moves across to block a player closing in from behind.
  */
 import { type Edge, type RoadNetwork, newFrame } from '../road/Network';
 import type { Controls, VehicleDynamics } from '../vehicle/Dynamics';
@@ -21,6 +23,8 @@ export interface Obstacle {
   width: number;
   /** lane another race driver is heading for (counts as taken) */
   lane?: number;
+  /** the player's car */
+  player?: boolean;
 }
 
 /** Lateral position of (edge, s, d) measured from the left edge of the lanes. */
@@ -61,6 +65,12 @@ export class LineCurvature {
     const n = this.k.length;
     return this.k[((Math.round(ls / CURV_STEP) % n) + n) % n];
   }
+
+  /** Metres of road ahead of `ls` before the curvature exceeds `kMax` (at most `max`). */
+  straight(ls: number, max: number, kMax: number) {
+    for (let x = 0; x < max; x += CURV_STEP * 2) if (this.at(ls + x) > kMax) return x;
+    return max;
+  }
 }
 
 export interface DriverSkill {
@@ -72,14 +82,43 @@ export interface DriverSkill {
   brake: number;
 }
 
+export interface DriverStyle {
+  /** bonus for staying in the chosen lane (metres of expected progress) */
+  sticky: number;
+  /** cost of a lane change, per lane */
+  changeCost: number;
+  /** how quickly the car moves across (multiplier) */
+  rate: number;
+  /** seconds between lane decisions */
+  interval: number;
+  /** gaps kept to the cars ahead and needed to cut in (multiplier) */
+  margin: number;
+  /** moves across into the lane of a quicker player closing in from behind */
+  block: boolean;
+}
+
+export const DEFAULT_STYLE: DriverStyle = { sticky: 18, changeCost: 6, rate: 1, interval: 0.25, margin: 1, block: false };
+
+/** seconds ahead over which the lanes are compared */
+const HORIZON_T = 6;
+/** a blocker moves across at most this often (s) */
+const BLOCK_COOLDOWN = 4.5;
+
 export class RaceDriver {
-  readonly controls: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: false };
+  readonly controls: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: false, boost: 0 };
+  readonly style: DriverStyle;
   /** lane the driver is heading for (0 = leftmost) */
   lane = 0;
   /** pace multiplier set by the race (catch-up / ease-off) */
   pace = 1;
   /** speed the driver wants right now (low when held up by traffic) */
   target = 0;
+  /** speed the road allows (corners, top speed) with nothing in the way */
+  free = 0;
+  /** free road ahead in the lanes the car is in and heading for (m, 220 = nothing in sight) */
+  room = 220;
+  /** seconds since the last move across to block the player */
+  blockT = BLOCK_COOLDOWN;
   /** lateral offset the car is steering for (moves towards the chosen lane at a bounded rate) */
   private dRef: number | null = null;
   private decideT = 0;
@@ -90,7 +129,10 @@ export class RaceDriver {
     readonly line: LineId,
     readonly curv: LineCurvature,
     public skill: DriverSkill,
-  ) {}
+    style: Partial<DriverStyle> = {},
+  ) {
+    this.style = { ...DEFAULT_STYLE, ...style };
+  }
 
   private route(e: Edge): Edge | null {
     return e.succ.find((n) => n.kind === 'main' && n.line === this.line) ?? null;
@@ -133,16 +175,28 @@ export class RaceDriver {
     const lanes = Math.max(1, Math.round(e.lanesAt(tracker.s)));
     const lw = e.laneWidth;
     const me = fromLeftEdge(e, tracker.s, tracker.d);
-    const cur = clamp(Math.floor(me / lw), 0, lanes - 1);
+    const myW = dyn.spec.halfWidth * 2;
+    // a narrow vehicle (an e-bike) also rides on the lane lines, filtering between the cars:
+    // positions every half lane (k + 0.5 is the line between lanes k and k + 1)
+    const narrow = myW < 1.2;
+    const step = narrow ? 0.5 : 1;
+    const cur = narrow ? clamp(Math.round((me / lw - 0.5) / step) * step, 0, lanes - 1) : clamp(Math.floor(me / lw), 0, lanes - 1);
     const v = Math.max(0, dyn.vx);
     const myLen = dyn.spec.halfLength * 2;
     const near: (Obstacle & { along: number })[] = [];
     for (const o of others) {
       let along = (((o.ls - ls) % L) + L) % L;
       if (along > L / 2) along -= L;
-      if (along > -30 && along < 220) near.push({ ...o, along });
+      if (along > -45 && along < 220) near.push({ ...o, along });
     }
-    const occupies = (o: Obstacle, k: number) => o.lane === k || (o.fromLeft + o.width / 2 + 0.3 > k * lw && o.fromLeft - o.width / 2 - 0.3 < (k + 1) * lw);
+    // the strip a position takes: a whole lane for a car, the bike's width and a little for a narrow vehicle
+    const bandHalf = myW / 2 + 0.12;
+    const occupies = (o: Obstacle, k: number) => {
+      if (o.lane === k) return true;
+      if (!narrow) return o.fromLeft + o.width / 2 + 0.3 > k * lw && o.fromLeft - o.width / 2 - 0.3 < (k + 1) * lw;
+      const c = (k + 0.5) * lw;
+      return o.fromLeft + o.width / 2 + 0.1 > c - bandHalf && o.fromLeft - o.width / 2 - 0.1 < c + bandHalf;
+    };
     const room = (k: number) => {
       let free = 220;
       let vLead = Infinity;
@@ -157,11 +211,15 @@ export class RaceDriver {
       return { free, vLead };
     };
     const aBrk = this.skill.brake * gripScale;
+    const M = this.style.margin;
     /** distance needed to drop to the speed of a car ahead, plus a margin */
-    const needs = (vLead: number) => (vLead < v ? (v * v - vLead * vLead) / (2 * aBrk) : 0) + 4 + v * 0.3;
-    // every lane the car's body is in at the moment (more than one while changing lanes)
+    const needs = (vLead: number) => (vLead < v ? (v * v - vLead * vLead) / (2 * aBrk) : 0) + (4 + v * 0.3) * M;
+    // every lane (position) the car's body is in at the moment (more than one while changing lanes)
     const mine: number[] = [];
-    for (let k = clamp(Math.floor((me - 1.1) / lw), 0, lanes - 1); k <= clamp(Math.floor((me + 1.1) / lw), 0, lanes - 1); k++) mine.push(k);
+    if (narrow) {
+      for (let k = 0; k <= lanes - 1; k += step) if (Math.abs((k + 0.5) * lw - me) < bandHalf + myW / 2) mine.push(k);
+      if (!mine.length) mine.push(cur);
+    } else for (let k = clamp(Math.floor((me - 1.1) / lw), 0, lanes - 1); k <= clamp(Math.floor((me + 1.1) / lw), 0, lanes - 1); k++) mine.push(k);
     // lanes that end ahead (dropped at a diverge into an exit ramp, or narrowing): leave them early,
     // otherwise the car is carried off into the exit
     const horizon = 60 + v * 4;
@@ -173,54 +231,75 @@ export class RaceDriver {
       }
       return false;
     };
-    // lane choice a few times a second: most room ahead, with some stickiness
+    // the speed the road allows here with nothing in the way
+    const vFree = this.cornerSpeed(ls, v, gripScale);
+    this.free = vFree;
+    this.blockT += dt;
+    // lane choice a few times a second: the most progress expected over the next seconds, with some stickiness
     this.decideT -= dt;
     if (this.decideT <= 0) {
-      this.decideT = 0.25;
+      this.decideT = this.style.interval;
       this.lane = clamp(this.lane, 0, lanes - 1);
+      // a blocker moves across in front of a quicker player closing in from behind in the next lane
+      let blockLane = -1;
+      if (this.style.block && this.blockT > BLOCK_COOLDOWN) {
+        for (const o of near) {
+          if (!o.player || o.along > -myLen - 1) continue;
+          const pk = clamp(Math.round((o.fromLeft / lw - 0.5) / step) * step, 0, lanes - 1);
+          const closing = o.v - v;
+          // only while the player can still react, never as a brake test
+          const ttc = (-o.along - (o.len + myLen) / 2) / Math.max(0.1, closing);
+          if (pk !== cur && Math.abs(pk - cur) <= 1 && closing > -1 && closing < 12 && ttc > 1.3) blockLane = pk;
+        }
+      }
       let best = this.lane;
       let bestScore = -Infinity;
-      for (let k = 0; k < lanes; k++) {
+      for (let k = 0; k <= lanes - 1; k += step) {
         const r = room(k);
-        // a car ahead only matters if it is slower than us
-        let score = Math.min(r.free, 180) + (r.vLead === Infinity ? 40 : clamp((r.vLead - v) * 4, -40, 40));
-        if (k === this.lane) score += 18;
-        score -= Math.abs(k - cur) * 6;
+        // metres the lane lets us cover: free driving up to the car ahead, then at its pace
+        let score = r.free >= 220 ? vFree * HORIZON_T + 20 : Math.min(vFree * HORIZON_T, r.free + Math.min(r.vLead, vFree) * HORIZON_T);
+        if (k === this.lane) score += this.style.sticky;
+        score -= Math.abs(k - cur) * this.style.changeCost;
         if (ending(k)) score -= 400;
+        if (k === blockLane) score += 80;
         // never move across a car that is alongside, nor in behind one we could not slow down for
         let blocked = k !== cur && r.free < needs(r.vLead);
         for (const o of near) {
           if (o.along < -myLen - 2 || o.along > myLen + 2) continue;
-          for (let j = Math.min(k, cur); j <= Math.max(k, cur); j++) if (j !== cur && occupies(o, j)) blocked = true;
+          for (let j = Math.min(k, cur); j <= Math.max(k, cur); j += step) if (j !== cur && occupies(o, j)) blocked = true;
         }
         if (!blocked && score > bestScore) {
           bestScore = score;
           best = k;
         }
       }
+      if (best === blockLane && best !== this.lane) this.blockT = 0;
       this.lane = best;
     }
     // target speed: corners, then whatever is ahead in the lanes we are in and the one we head for
-    let vt = this.cornerSpeed(ls, v, gripScale);
+    let vt = vFree;
+    let roomNow = 220;
     for (const k of new Set([this.lane, ...mine])) {
       const r = room(k);
+      roomNow = Math.min(roomNow, r.free);
       if (r.free >= 220) continue;
-      const keep = 3 + v * 0.3;
+      const keep = (3 + v * 0.3) * M;
       // close the gap no faster than we can brake for it; drop back when already too close
       vt = Math.min(vt, r.free > keep ? Math.sqrt(r.vLead ** 2 + 2 * aBrk * (r.free - keep)) : r.vLead * 0.85 * (r.free / keep));
     }
+    this.room = roomNow;
     // lateral reference: towards the chosen lane at a bounded rate (smooth lane changes at speed)
     const goal = e.laneCenter(tracker.s, this.lane);
     if (this.dRef === null || Math.abs(this.dRef - tracker.d) > 4) this.dRef = tracker.d;
-    const rate = 1.4 + v * 0.03;
+    const rate = (1.4 + v * 0.03) * this.style.rate;
     this.dRef += clamp(goal - this.dRef, -rate * dt, rate * dt);
-    // give a car alongside some room instead of rubbing doors with it
-    const myW = dyn.spec.halfWidth * 2;
+    // give a car alongside some room instead of rubbing doors with it (a filtering bike makes do with less)
+    const room0 = narrow ? 0.3 : 0.6;
     let push = 0;
     for (const o of near) {
       if (Math.abs(o.along) > (o.len + myLen) / 2 + 1.5) continue;
       const gap = Math.abs(me - o.fromLeft) - (myW + o.width) / 2;
-      if (gap < 0.6) push += Math.sign(me - o.fromLeft || 1) * (0.6 - gap);
+      if (gap < room0) push += Math.sign(me - o.fromLeft || 1) * (room0 - gap);
     }
     // pure pursuit; the target stays inside the lanes of the road ahead (keeps clear of gores and walls)
     const ld = 6 + v * 0.45;

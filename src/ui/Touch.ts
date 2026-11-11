@@ -10,7 +10,7 @@ export class TouchControls {
   ) {
     this.el = document.createElement('div');
     this.el.className = 'touch';
-    this.el.innerHTML = `<div class="pad steer">◀ 转向 ▶</div><div class="pad gas">油门</div><div class="pad brk">刹车</div><div class="pad btn" data-a="camera">视角</div>`;
+    this.el.innerHTML = `<div class="pad steer">◀ 转向 ▶</div><div class="pad gas">油门</div><div class="pad brk">刹车</div><div class="pad nos">N₂</div><div class="pad btn" data-a="camera">视角</div>`;
     root.appendChild(this.el);
     const steer = this.el.querySelector('.steer') as HTMLElement;
     const setSteer = (e: PointerEvent) => {
@@ -38,6 +38,12 @@ export class TouchControls {
     };
     hold('.gas', 'throttle');
     hold('.brk', 'brake');
+    const nos = this.el.querySelector('.nos') as HTMLElement;
+    nos.addEventListener('pointerdown', (e) => {
+      nos.setPointerCapture(e.pointerId);
+      input.touch.nitro = true;
+    });
+    for (const ev of ['pointerup', 'pointercancel'] as const) nos.addEventListener(ev, () => (input.touch.nitro = false));
     (this.el.querySelector('[data-a="camera"]') as HTMLElement).addEventListener('pointerdown', () => input.trigger('camera'));
     window.addEventListener(
       'touchstart',

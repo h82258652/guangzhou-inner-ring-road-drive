@@ -4,8 +4,10 @@
  * smoothing, lane/width layout, ramp attachment geometry and open (gore) zones.
  * Elevation is solved separately in ./elevation.ts.
  */
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { loadCache, geomToXZ, numTag, proj, type OsmElement, type OsmWay, type OsmRelation } from './osm';
-import { STATION_REF } from './config';
+import { CACHE_DIR, CONNECTORS, STATION_REF, SURFACE_LINKS } from './config';
 import {
   type V2,
   cumulativeLengths,
@@ -34,6 +36,15 @@ const MAX_RADIAL_RUNOUT = 350;
 const LAYER_HEIGHT = [0, 9.5, 14.5, 19.5, 24.5];
 
 export const RING_NAMES = new Set(['内环路', '江湾大桥', '江湾桥']);
+
+/** Name of a connector expressway (see CONNECTORS) contained in a way name, or null. */
+export function connectorName(name: string | null | undefined): string | null {
+  return (name && CONNECTORS.find((c) => name.includes(c))) || null;
+}
+/** Synthetic at-grade links (see SURFACE_LINKS) get negative way ids. */
+export const isSurfaceLink = (wayId: number) => wayId < 0;
+/** A carriageway of a connector (its slip roads are links, even where OSM gives them its name). */
+const isConnectorWay = (w: Way) => !w.isLink && !!connectorName(w.name);
 
 export interface Way {
   id: number;
@@ -148,6 +159,174 @@ function parseWays(elements: OsmElement[]): { ways: Map<number, Way>; relMembers
   return { ways, relMembers };
 }
 
+const isBridgeWay = (w: Way) => !!w.tags.bridge && w.tags.bridge !== 'no';
+
+/**
+ * OSM leaves a few short pieces of the connector viaducts without bridge tags (or with a layer that
+ * does not match the deck they continue): a piece between two bridges is a bridge on the higher of
+ * their levels, otherwise the deck would be pulled down to the ground and back up.
+ */
+function fixConnectorTags(ways: Map<number, Way>) {
+  const conn = [...ways.values()].filter(isConnectorWay);
+  const byStart = new Map<number, Way[]>();
+  const byEnd = new Map<number, Way[]>();
+  const push = (m: Map<number, Way[]>, k: number, w: Way) => {
+    let a = m.get(k);
+    if (!a) m.set(k, (a = []));
+    a.push(w);
+  };
+  for (const w of conn) {
+    push(byStart, w.nodes[0], w);
+    push(byEnd, w.nodes[w.nodes.length - 1], w);
+  }
+  const level = (w: Way) => numTag(w.tags, 'layer') ?? 1;
+  for (const w of conn) {
+    if (isBridgeWay(w)) continue;
+    const prev = (byEnd.get(w.nodes[0]) ?? []).filter(isBridgeWay);
+    const next = (byStart.get(w.nodes[w.nodes.length - 1]) ?? []).filter(isBridgeWay);
+    if (!prev.length || !next.length) continue;
+    const layer = Math.max(...prev.map(level), ...next.map(level));
+    w.tags = { ...w.tags, bridge: 'viaduct', layer: String(layer) };
+  }
+}
+
+/**
+ * Adds the at-grade SURFACE_LINKS as one-way synthetic ways (negative ids): the shortest route
+ * along the streets of roads.json between the two nodes (a smooth curve if there is none), with
+ * the corners rounded so that a car can follow it.
+ */
+function addSurfaceLinks(ways: Map<number, Way>) {
+  const nodePos = new Map<number, V2>();
+  for (const w of ways.values()) w.nodes.forEach((n, i) => nodePos.set(n, w.pts[i]));
+  // street graph
+  const adj = new Map<number, { to: number; len: number; name: string }[]>();
+  if (existsSync(join(CACHE_DIR, 'roads.json'))) {
+    for (const e of loadCache('roads.json')) {
+      if (e.type !== 'way') continue;
+      const w = e as OsmWay;
+      if (!w.nodes || !w.geometry || w.nodes.length !== w.geometry.length) continue;
+      const t = w.tags ?? {};
+      if (t.tunnel && t.tunnel !== 'no') continue;
+      if (t.highway === 'pedestrian') continue;
+      const pts = geomToXZ(w.geometry);
+      const ow = t.oneway === 'yes' || t.oneway === '1' ? 1 : t.oneway === '-1' ? -1 : 0;
+      for (let i = 0; i + 1 < w.nodes.length; i++) {
+        nodePos.set(w.nodes[i], pts[i]);
+        nodePos.set(w.nodes[i + 1], pts[i + 1]);
+        const len = dist2(pts[i], pts[i + 1]);
+        const add = (a: number, b: number) => {
+          let l = adj.get(a);
+          if (!l) adj.set(a, (l = []));
+          l.push({ to: b, len, name: t.name ?? '' });
+        };
+        if (ow >= 0) add(w.nodes[i], w.nodes[i + 1]);
+        if (ow <= 0) add(w.nodes[i + 1], w.nodes[i]);
+      }
+    }
+  }
+  const route = (from: number, to: number): { nodes: number[]; names: string[] } | null => {
+    const dist = new Map<number, number>([[from, 0]]);
+    const prev = new Map<number, { n: number; name: string }>();
+    const open = [from];
+    while (open.length) {
+      open.sort((a, b) => dist.get(b)! - dist.get(a)!);
+      const n = open.pop()!;
+      if (n === to) break;
+      const dn = dist.get(n)!;
+      if (dn > 1500) break;
+      for (const l of adj.get(n) ?? []) {
+        const d = dn + l.len;
+        if (d < (dist.get(l.to) ?? Infinity)) {
+          if (!dist.has(l.to)) open.push(l.to);
+          dist.set(l.to, d);
+          prev.set(l.to, { n, name: l.name });
+        }
+      }
+    }
+    if (!prev.has(to)) return null;
+    const nodes = [to];
+    const names: string[] = [];
+    for (let n = to; n !== from; ) {
+      const p = prev.get(n)!;
+      if (p.name) names.push(p.name);
+      nodes.unshift(p.n);
+      n = p.n;
+    }
+    return { nodes, names };
+  };
+  let nextId = -1;
+  for (const link of SURFACE_LINKS) {
+    const a = nodePos.get(link.from);
+    const b = nodePos.get(link.to);
+    if (!a || !b) {
+      console.warn(`  surface link ${link.note}: node missing, skipped`);
+      continue;
+    }
+    // directions of the roads joined at either end
+    const inWay = [...ways.values()].find((w) => w.nodes[w.nodes.length - 1] === link.from);
+    const outWay = [...ways.values()].find((w) => w.nodes[0] === link.to);
+    let r = link.via?.every((n) => nodePos.has(n)) ? { nodes: [link.from, ...link.via, link.to], names: [link.name] } : route(link.from, link.to);
+    // a street route with a detour (one-way streets, U-turns) is no use: take the direct curve
+    if (r && !link.via) {
+      let len = 0;
+      for (let i = 1; i < r.nodes.length; i++) len += dist2(nodePos.get(r.nodes[i - 1])!, nodePos.get(r.nodes[i])!);
+      if (len > dist2(a, b) * 1.6 + 40) r = null;
+    }
+    let raw: V2[];
+    let name = link.name;
+    if (r && r.nodes.length >= 2) {
+      raw = r.nodes.map((n) => nodePos.get(n)!);
+      const count = new Map<string, number>();
+      for (const nm of r.names) count.set(nm, (count.get(nm) ?? 0) + 1);
+      name = [...count.entries()].sort((x, y) => y[1] - x[1])[0]?.[0] ?? link.name;
+    } else {
+      // no street route: a cubic Hermite curve continuing the joined roads
+      const ta = inWay ? unit(inWay.pts[inWay.pts.length - 2], inWay.pts[inWay.pts.length - 1]) : unit(a, b);
+      const tb = outWay ? unit(outWay.pts[0], outWay.pts[1]) : unit(a, b);
+      const L = dist2(a, b);
+      raw = [];
+      for (let k = 0; k <= 20; k++) {
+        const t = k / 20;
+        const h00 = 2 * t ** 3 - 3 * t ** 2 + 1;
+        const h10 = t ** 3 - 2 * t ** 2 + t;
+        const h01 = -2 * t ** 3 + 3 * t ** 2;
+        const h11 = t ** 3 - t ** 2;
+        raw.push([h00 * a[0] + h10 * L * ta[0] + h01 * b[0] + h11 * L * tb[0], h00 * a[1] + h10 * L * ta[1] + h01 * b[1] + h11 * L * tb[1]]);
+      }
+    }
+    // round the street corners off (ends stay put), lead in / out along the joined roads
+    let pts = resampleUniform(raw, 2, false).pts;
+    pts = gaussianSmooth(gaussianSmooth(pts, 5, false), 5, false);
+    const nodes = pts.map((_, i) => (i === 0 ? link.from : i === pts.length - 1 ? link.to : nextId--));
+    const id = nextId--;
+    ways.set(id, {
+      id,
+      nodes,
+      pts,
+      tags: { highway: 'trunk_link', oneway: 'yes', lanes: '2', maxspeed: '40', ...(name ? { name } : {}) },
+      highway: 'trunk_link',
+      name: name || null,
+      oneway: 1,
+      isLink: true,
+    });
+    let len = 0;
+    let minR = Infinity;
+    for (let i = 1; i < pts.length; i++) {
+      len += dist2(pts[i - 1], pts[i]);
+      if (i + 1 < pts.length) {
+        const turn = Math.abs(wrapAngle(heading(pts[i], pts[i + 1]) - heading(pts[i - 1], pts[i])));
+        if (turn > 1e-6) minR = Math.min(minR, dist2(pts[i - 1], pts[i]) / turn);
+      }
+    }
+    console.log(`  surface link ${link.note}: ${len.toFixed(0)} m${r ? ` along ${name || 'streets'}` : ' (curve)'}, min radius ${minR.toFixed(0)} m`);
+  }
+}
+
+function unit(a: V2, b: V2): V2 {
+  const l = dist2(a, b) || 1;
+  return [(b[0] - a[0]) / l, (b[1] - a[1]) / l];
+}
+
 export function directed(w: Way, dir: 1 | -1): DWay {
   const nodes = dir === 1 ? w.nodes : [...w.nodes].reverse();
   const pts = dir === 1 ? w.pts : [...w.pts].reverse();
@@ -228,6 +407,8 @@ function rotate<T>(a: T[], k: number): T[] {
 
 export function buildNetwork(): Network {
   const { ways, relMembers } = parseWays(loadCache('expressways.json'));
+  fixConnectorTags(ways);
+  addSurfaceLinks(ways);
   const { out, inc } = buildAdjacency(ways);
   const nodePos = new Map<number, V2>();
   for (const w of ways.values()) w.nodes.forEach((n, i) => nodePos.set(n, w.pts[i]));
@@ -286,18 +467,25 @@ export function buildNetwork(): Network {
   const explore = (d: DWay, acc: number, depth: number, forward: boolean) => {
     const k = keyOf(d);
     if (included.has(k) || loopWayIds.has(d.way.id) || d.way.oneway === 0) return;
-    // tunnels (e.g. 珠江隧道) are not modelled: the ramp ends at the portal
-    if (isTunnel(d)) return;
-    if (depth > 0 && isMajorOther(d) && acc > MAX_RADIAL_RUNOUT) return;
+    const connector = isConnectorWay(d.way);
+    // tunnels (e.g. 珠江隧道) are not modelled: the ramp ends at the portal (the "tunnels" of a
+    // connector viaduct are sections enclosed by noise barriers: modelled as open deck)
+    if (isTunnel(d) && !connector) return;
+    if (depth > 0 && !connector && isMajorOther(d) && acc > MAX_RADIAL_RUNOUT) return;
     included.set(k, d);
     const node = forward ? d.nodes[d.nodes.length - 1] : d.nodes[0];
     if (loopNodeSet.has(node)) return;
-    const total = acc + d.len;
+    // connectors are followed to their end, as a through route: their own on- and off-ramps
+    // (short stubs that climb onto the decks over a few dozen metres in OSM) are not modelled
+    const total = connector ? 0 : acc + d.len;
     if (total > MAX_RAMP_LEN) return;
-    for (const n of (forward ? out : inc).get(node) ?? []) {
-      if (n.way.id === d.way.id) continue;
-      explore(n, total, depth + 1, forward);
+    let next = ((forward ? out : inc).get(node) ?? []).filter((n) => n.way.id !== d.way.id);
+    if (connector) {
+      const through = next.filter((n) => isConnectorWay(n.way));
+      const carriageway = next.filter((n) => !n.way.isLink);
+      next = through.length ? through : carriageway.length ? carriageway : next;
     }
+    for (const n of next) explore(n, total, depth + 1, forward);
   };
   for (const id of ['A', 'B'] as LineId[]) {
     for (const n of loops[id].nodes) {
@@ -522,6 +710,8 @@ export function buildNetwork(): Network {
 }
 
 const halfDeck = (e: Edge, i: number) => Math.max(-e.bl[i], e.br[i]) + 0.5;
+/** Sample on a synthetic at-grade link (it follows the streets: left where it is, under any viaduct). */
+const onSurfaceLink = (e: Edge, i: number) => isSurfaceLink(e.chain[clamp(e.srcWay[i], 0, e.chain.length - 1)].way.id);
 
 function sharesNodeNear(a: Edge, ia: number, b: Edge, ib: number, dist: number) {
   for (const n of [a.fromNode, a.toNode]) {
@@ -554,7 +744,7 @@ function separateOverlappingRamps(net: Network): boolean {
     const push: V2[] = r.pts.map(() => [0, 0]);
     let any = false;
     for (let i = 0; i < r.pts.length; i++) {
-      if (r.coupleEdge[i] >= 0 || r.ol[i] >= 0 || r.or[i] >= 0) continue;
+      if (r.coupleEdge[i] >= 0 || r.ol[i] >= 0 || r.or[i] >= 0 || onSurfaceLink(r, i)) continue;
       const p = r.pts[i];
       const cx = Math.floor(p[0] / cell);
       const cz = Math.floor(p[1] / cell);
@@ -590,7 +780,7 @@ function separateOverlappingRamps(net: Network): boolean {
     const f = Math.min(peak(sm) > 1e-6 ? peak(push) / peak(sm) : 1, 2.5);
     const n = r.pts.length;
     const distFixed = new Array(n).fill(1e9);
-    for (let i = 0; i < n; i++) if (r.coupleEdge[i] >= 0 || r.ol[i] >= 0 || r.or[i] >= 0) distFixed[i] = 0;
+    for (let i = 0; i < n; i++) if (r.coupleEdge[i] >= 0 || r.ol[i] >= 0 || r.or[i] >= 0 || onSurfaceLink(r, i)) distFixed[i] = 0;
     for (let i = 1; i < n; i++) distFixed[i] = Math.min(distFixed[i], distFixed[i - 1] + 1);
     for (let i = n - 2; i >= 0; i--) distFixed[i] = Math.min(distFixed[i], distFixed[i + 1] + 1);
     for (let i = 0; i < n; i++) {
@@ -846,7 +1036,8 @@ function applyAttachment(net: Network, at: Attachment) {
     const halfB = (B.lanes[i] * B.laneWidth) / 2;
     const need = halfT + halfB;
     const sep = side * pr.lateral;
-    const extra = smax(sep, need, 2.5) - sep;
+    // fade out towards the end of the corrected run (no step where it stops)
+    const extra = (smax(sep, need, 2.5) - sep) * (1 - smoothstep(240, 320, u));
     const nrm = trackNormal(tr, pr.k);
     corrB[i] = [nrm[0] * side * extra * at.wBranch, nrm[1] * side * extra * at.wBranch];
     if (at.wThrough > 0) {

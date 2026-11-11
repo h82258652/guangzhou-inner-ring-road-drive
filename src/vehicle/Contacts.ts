@@ -6,6 +6,7 @@
 import { obbOverlap, type Box2 } from './Collision';
 import type { Player } from './Player';
 import type { Car } from '../traffic/Traffic';
+import { clamp } from '../shared/math';
 
 export interface Contact {
   a: Player;
@@ -44,7 +45,8 @@ export function resolveContacts(bodies: Player[], cars: Car[]): Contact[] {
       dyn.setWorldVelocity(vx + (j / mP) * ov.nx, vz + (j / mP) * ov.nz);
       const along = Math.cos(car.heading) * ov.nx + Math.sin(car.heading) * ov.nz;
       car.v = Math.max(0, car.v - (j / TRAFFIC_MASS) * along);
-      car.bumped = 2.5;
+      // a scrape makes the driver lift for a moment; a real knock brings the car to a stop
+      car.bumped = Math.max(car.bumped, clamp(-rel * 0.5, 0.3, 2.5));
       out.push({ a: p, b: car, impact: -rel });
     }
   }

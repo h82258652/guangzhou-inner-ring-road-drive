@@ -13,9 +13,17 @@ export class AudioEngine {
   private scrapeGain!: GainNode;
   private hornGain!: GainNode;
   private rainGain!: GainNode;
+  private nitroGain!: GainNode;
+  private nitroFilter!: BiquadFilterNode;
+  private motorOsc: OscillatorNode[] = [];
+  private motorGain!: GainNode;
+  private beepGain!: GainNode;
   private noiseBuf!: AudioBuffer;
   volume = 0.7;
   private signalTimer = 0;
+  /** an e-bike: the whine of a hub motor instead of an engine, and an electric "嘀嘀" horn */
+  electric = false;
+  private beepT = 0;
 
   /** Must be called from a user gesture. */
   init() {
@@ -125,6 +133,51 @@ export class AudioEngine {
     this.rainGain = ctx.createGain();
     this.rainGain.gain.value = 0;
     noise().connect(rf).connect(this.rainGain).connect(this.master);
+
+    // nitro: hissing roar while lit
+    this.nitroFilter = ctx.createBiquadFilter();
+    this.nitroFilter.type = 'bandpass';
+    this.nitroFilter.frequency.value = 1600;
+    this.nitroFilter.Q.value = 0.7;
+    this.nitroGain = ctx.createGain();
+    this.nitroGain.gain.value = 0;
+    noise().connect(this.nitroFilter).connect(this.nitroGain).connect(this.master);
+
+    // e-bike hub motor: a whine rising with the road speed
+    this.motorGain = ctx.createGain();
+    this.motorGain.gain.value = 0;
+    const mf = ctx.createBiquadFilter();
+    mf.type = 'bandpass';
+    mf.frequency.value = 1400;
+    mf.Q.value = 0.8;
+    for (const [type, mul, gain] of [
+      ['sine', 1, 0.6],
+      ['triangle', 2, 0.3],
+      ['sawtooth', 3, 0.08],
+    ] as [OscillatorType, number, number][]) {
+      const o = ctx.createOscillator();
+      o.type = type;
+      o.frequency.value = 200 * mul;
+      (o as OscillatorNode & { mul?: number }).mul = mul;
+      const g = ctx.createGain();
+      g.gain.value = gain;
+      o.connect(g).connect(mf);
+      o.start();
+      this.motorOsc.push(o);
+    }
+    mf.connect(this.motorGain).connect(this.master);
+
+    // e-bike horn: a shrill electronic beep, pulsed
+    this.beepGain = ctx.createGain();
+    this.beepGain.gain.value = 0;
+    const bo = ctx.createOscillator();
+    bo.type = 'square';
+    bo.frequency.value = 2350;
+    const bf = ctx.createBiquadFilter();
+    bf.type = 'lowpass';
+    bf.frequency.value = 3800;
+    bo.connect(bf).connect(this.beepGain).connect(this.master);
+    bo.start();
   }
 
   setVolume(v: number) {
@@ -138,20 +191,36 @@ export class AudioEngine {
     else void this.ctx.resume();
   }
 
-  update(dt: number, p: { rpm: number; throttle: number; speed: number; slip: number; scraping: boolean; horn: boolean; rain: boolean; signal: boolean }) {
+  update(dt: number, p: { rpm: number; throttle: number; speed: number; slip: number; scraping: boolean; horn: boolean; rain: boolean; signal: boolean; boost?: number }) {
     const ctx = this.ctx;
     if (!ctx) return;
     const t = ctx.currentTime;
-    const f0 = (p.rpm / 60) * 2; // 4-cylinder firing frequency
-    for (const o of this.engOsc) o.frequency.setTargetAtTime(f0 * ((o as OscillatorNode & { mul?: number }).mul ?? 1), t, 0.03);
-    this.engFilter.frequency.setTargetAtTime(300 + p.throttle * 2200 + p.rpm * 0.12, t, 0.05);
-    this.engGain.gain.setTargetAtTime(0.06 + p.throttle * 0.1 + (p.rpm / 7000) * 0.05, t, 0.08);
+    const boost = p.boost ?? 0;
     const v = Math.abs(p.speed);
+    const mul = (o: OscillatorNode) => (o as OscillatorNode & { mul?: number }).mul ?? 1;
+    if (this.electric) {
+      this.engGain.gain.setTargetAtTime(0, t, 0.05);
+      const fm = 140 + v * 58 + boost * 260;
+      for (const o of this.motorOsc) o.frequency.setTargetAtTime(fm * mul(o), t, 0.04);
+      this.motorGain.gain.setTargetAtTime(0.015 + p.throttle * 0.05 + Math.min(1, v / 15) * 0.02 + boost * 0.03, t, 0.06);
+    } else {
+      this.motorGain.gain.setTargetAtTime(0, t, 0.05);
+      const f0 = (p.rpm / 60) * 2; // 4-cylinder firing frequency
+      for (const o of this.engOsc) o.frequency.setTargetAtTime(f0 * mul(o), t, 0.03);
+      this.engFilter.frequency.setTargetAtTime(300 + p.throttle * 2200 + p.rpm * 0.12 + boost * 900, t, 0.05);
+      this.engGain.gain.setTargetAtTime(0.06 + p.throttle * 0.1 + (p.rpm / 7000) * 0.05 + boost * 0.04, t, 0.08);
+    }
+    // (an overclocked hub motor crackles higher and quieter)
+    this.nitroGain.gain.setTargetAtTime(boost * (this.electric ? 0.07 : 0.13), t, 0.06);
+    this.nitroFilter.frequency.setTargetAtTime(1300 + boost * 1300 + v * 12 + (this.electric ? 2200 : 0), t, 0.1);
     this.windFilter.frequency.setTargetAtTime(250 + v * 35, t, 0.2);
     this.windGain.gain.setTargetAtTime(clamp((v / 30) ** 2 * 0.22, 0, 0.35), t, 0.2);
     this.tyreGain.gain.setTargetAtTime(clamp(p.slip, 0, 1) * 0.22, t, 0.05);
     this.scrapeGain.gain.setTargetAtTime(p.scraping && v > 2 ? clamp(v / 20, 0.1, 0.5) : 0, t, 0.04);
-    this.hornGain.gain.setTargetAtTime(p.horn ? 0.12 : 0, t, 0.02);
+    this.hornGain.gain.setTargetAtTime(p.horn && !this.electric ? 0.12 : 0, t, 0.02);
+    // 嘀嘀: beeps of 0.13 s, 0.09 s apart, for as long as the button is held
+    this.beepT = p.horn && this.electric ? this.beepT + dt : 0;
+    this.beepGain.gain.setTargetAtTime(p.horn && this.electric && this.beepT % 0.22 < 0.13 ? 0.07 : 0, t, 0.008);
     this.rainGain.gain.setTargetAtTime(p.rain ? 0.12 : 0, t, 0.5);
     if (p.signal) {
       this.signalTimer -= dt;
@@ -218,6 +287,44 @@ export class AudioEngine {
   shutter() {
     this.click(2600, 0.05, 0.12);
     setTimeout(() => this.click(2000, 0.04, 0.1), 70);
+  }
+
+  /** Whoosh as the nitro lights. */
+  nitroIgnite() {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t0 = ctx.currentTime;
+    const s = ctx.createBufferSource();
+    s.buffer = this.noiseBuf;
+    const f = ctx.createBiquadFilter();
+    f.type = 'bandpass';
+    f.Q.value = 1.4;
+    f.frequency.setValueAtTime(260, t0);
+    f.frequency.exponentialRampToValueAtTime(3400, t0 + 0.38);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(0.32, t0 + 0.07);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.62);
+    s.connect(f).connect(g).connect(this.master);
+    s.start(t0);
+    s.stop(t0 + 0.66);
+  }
+
+  /** Short rising blip: nitro earned. */
+  blip() {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t0 = ctx.currentTime;
+    const o = ctx.createOscillator();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(1200, t0);
+    o.frequency.exponentialRampToValueAtTime(2300, t0 + 0.09);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.06, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.16);
+    o.connect(g).connect(this.master);
+    o.start(t0);
+    o.stop(t0 + 0.18);
   }
 
   chime() {

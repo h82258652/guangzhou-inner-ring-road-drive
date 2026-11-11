@@ -1,5 +1,6 @@
 /** Heads-up display: speedometer, speed limit, line badge, section, next exit, guidance, stats, toasts. */
 import type { LineId } from '../shared/types';
+import { isConnectorSection } from '../road/Network';
 
 /** Race information shown instead of the trip panels. */
 export interface RaceHudState {
@@ -10,7 +11,7 @@ export interface RaceHudState {
   remaining: number;
   distance: number;
   /** standings: name, gap to the player in metres (positive = ahead), finished */
-  board: { name: string; gap: number; me: boolean; color: number; finished: boolean }[];
+  board: { name: string; tag?: string; gap: number; me: boolean; color: number; finished: boolean }[];
   warning: string | null;
 }
 
@@ -32,6 +33,10 @@ export interface HudState {
   lightsOn: boolean;
   camName: string;
   race?: RaceHudState | null;
+  /** nitro tank 0..1, lit, enough in the tank to light */
+  nitro?: { level: number; active: boolean; ready: boolean } | null;
+  /** riding an e-bike (single speed, smaller speedometer scale) */
+  electric?: boolean;
 }
 
 export class Hud {
@@ -50,6 +55,8 @@ export class Hud {
   private fpsEl: HTMLDivElement;
   private raceEl: HTMLDivElement;
   private countEl: HTMLDivElement;
+  private nitroEl: HTMLDivElement;
+  private nitroFill: HTMLDivElement;
   private lastKey = '';
   private lastCount = '';
   private blink = 0;
@@ -69,6 +76,7 @@ export class Hud {
       <div class="limit">60</div>
       <div class="signals"><span>◀</span><span>▶</span></div>
       <div class="speedo"><canvas width="420" height="420"></canvas></div>
+      <div class="nitro" title="氮气（Shift / N）"><div class="tube"><div class="fill"></div></div><div class="lbl">N₂</div></div>
       <div class="racepanel hidden"></div>
       <div class="countdown hidden"></div>
       <div class="fps"></div>`;
@@ -89,6 +97,18 @@ export class Hud {
     this.fpsEl = this.el.querySelector('.fps') as HTMLDivElement;
     this.raceEl = this.el.querySelector('.racepanel') as HTMLDivElement;
     this.countEl = this.el.querySelector('.countdown') as HTMLDivElement;
+    this.nitroEl = this.el.querySelector('.nitro') as HTMLDivElement;
+    this.nitroFill = this.el.querySelector('.nitro .fill') as HTMLDivElement;
+  }
+
+  /** Short label rising from the nitro gauge when the tank gets a bonus. */
+  nitroPop(text: string) {
+    const p = document.createElement('div');
+    p.className = 'pop';
+    p.textContent = text;
+    this.nitroEl.appendChild(p);
+    while (this.nitroEl.querySelectorAll('.pop').length > 3) this.nitroEl.querySelector('.pop')!.remove();
+    setTimeout(() => p.remove(), 1300);
   }
 
   show(on: boolean) {
@@ -110,6 +130,12 @@ export class Hud {
 
   update(s: HudState, dt: number) {
     this.drawSpeedo(s);
+    this.nitroEl.classList.toggle('hidden', !s.nitro);
+    if (s.nitro) {
+      this.nitroFill.style.height = `${(s.nitro.level * 100).toFixed(1)}%`;
+      this.nitroEl.classList.toggle('active', s.nitro.active);
+      this.nitroEl.classList.toggle('ready', s.nitro.ready && !s.nitro.active);
+    }
     this.limitEl.classList.toggle('hidden', s.limit === null);
     if (s.limit !== null) {
       this.limitEl.textContent = String(s.limit);
@@ -122,7 +148,9 @@ export class Hud {
       const color = s.line === 'A' ? 'var(--a-line)' : s.line === 'B' ? 'var(--b-line)' : '#777';
       this.badge.innerHTML = s.line
         ? `<div class="ring" style="background:${color}">${s.line}</div><div><div class="t1">内环路 ${s.line}线</div><div class="t2">${s.line === 'A' ? '逆时针 · Counter-clockwise' : '顺时针 · Clockwise'}${s.onRamp ? ' · 匝道' : ''}</div></div>`
-        : `<div class="ring" style="background:#777">匝</div><div><div class="t1">匝道</div><div class="t2">Ramp</div></div>`;
+        : isConnectorSection(s.section)
+          ? `<div class="ring" style="background:#3f6e8c">高</div><div><div class="t1">东濠涌高架</div><div class="t2">Donghaochong Viaduct · ${s.section.includes('北') ? '上层北行' : '下层南行'}</div></div>`
+          : `<div class="ring" style="background:#777">匝</div><div><div class="t1">匝道</div><div class="t2">Ramp</div></div>`;
       this.sectionEl.innerHTML = `${escapeHtml(s.section || '内环路')}<small>路段</small>`;
     }
     if (s.nextExit) {
@@ -161,7 +189,8 @@ export class Hud {
       .map((b, k) => {
         const gap = b.me ? '' : b.finished ? '完赛' : `${b.gap > 0 ? '+' : '−'}${Math.abs(b.gap) >= 1000 ? `${(Math.abs(b.gap) / 1000).toFixed(1)} km` : `${Math.round(Math.abs(b.gap))} m`}`;
         const dot = `<i style="background:#${b.color.toString(16).padStart(6, '0')}"></i>`;
-        return `<div class="standing${b.me ? ' me' : ''}"><span class="k">${k + 1}</span>${dot}<span class="n">${escapeHtml(b.name)}</span><span class="g">${gap}</span></div>`;
+        const tag = b.tag ? `<span class="t">${escapeHtml(b.tag)}</span>` : '';
+        return `<div class="standing${b.me ? ' me' : ''}"><span class="k">${k + 1}</span>${dot}<span class="n">${escapeHtml(b.name)}${tag}</span><span class="g">${gap}</span></div>`;
       })
       .join('');
     const count = r.clock < 0 ? String(Math.ceil(-r.clock)) : r.clock < 1.2 ? 'GO!' : '';
@@ -186,8 +215,8 @@ export class Hud {
     g.fill();
     const a0 = Math.PI * 0.75;
     const a1 = Math.PI * 2.25;
-    // race cars are tuned for more than the city scale
-    const maxV = s.race ? 240 : 160;
+    // race cars are tuned for more than the city scale; an e-bike for rather less
+    const maxV = s.electric ? 80 : s.race ? 240 : 160;
     const ang = (v: number) => a0 + (a1 - a0) * Math.min(1, v / maxV);
     // rpm arc (inner)
     g.lineWidth = 10;
@@ -247,7 +276,7 @@ export class Hud {
     g.fillText('km/h', c, c + 112);
     g.font = 'bold 30px sans-serif';
     g.fillStyle = '#ffd34d';
-    g.fillText(s.gear === -1 ? 'R' : s.gear === 0 ? 'N' : `D${s.gear}`, c, c - 64);
+    g.fillText(s.gear === -1 ? 'R' : s.gear === 0 ? 'N' : s.electric ? 'D' : `D${s.gear}`, c, c - 64);
   }
 }
 

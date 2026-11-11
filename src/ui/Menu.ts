@@ -1,5 +1,5 @@
 /** Main menu, pause menu, help and result screens. */
-import type { RoadNetwork } from '../road/Network';
+import { type Edge, isConnectorSection, type RoadNetwork } from '../road/Network';
 import type { GameOptions, Quality, Settings } from '../core/Settings';
 import type { LineId } from '../shared/types';
 import { escapeHtml } from './Hud';
@@ -26,7 +26,27 @@ export function startPoints(net: RoadNetwork, line: LineId, mainOnly = false): S
     if (en.line !== line) return;
     out.push({ id: `ramp:${i}`, label: `入口 · ${en.name}${en.side === 'left' ? '（左侧汇入）' : ''}` });
   });
+  // connecting viaducts (东濠涌高架): from the start of the viaduct itself
+  for (const x of net.exits) {
+    if (x.line !== line || !x.code) continue;
+    const at = connectorStart(net, x);
+    if (at) out.push({ id: `conn:${x.code}`, label: `高架 · ${at.name}` });
+  }
   return out;
+}
+
+/** Where an exit ramp turns into a connecting viaduct that leads back onto the ring (null for ordinary exits). */
+export function connectorStart(net: RoadNetwork, x: { edge: number; terminals: number[] }): { edge: Edge; s: number; name: string } | null {
+  if (x.terminals.length) return null;
+  let e: Edge | null = net.edges[x.edge];
+  for (let k = 0; e && e.kind === 'ramp' && k < 12; k++) {
+    for (let s = 0; s < e.length; s += 5) {
+      const name = net.nameAt(e, s);
+      if (isConnectorSection(name)) return { edge: e, s, name };
+    }
+    e = e.succ.find((n) => n.kind === 'ramp') ?? null;
+  }
+  return null;
 }
 
 function seg(name: string, value: string, items: [string, string, string?][]) {
@@ -90,7 +110,7 @@ export class Menu {
           ['normal', '老司机'],
           ['hard', '车神'],
         ])}</div>
-        <div class="note">竞速模式无视一切交通法规：不限速、不拍照、不记违章。从最后一排发车，先冲过终点线者胜；驶离主线可按 <kbd>R</kbd> 回到赛道。</div>`
+        <div class="note">竞速模式无视一切交通法规：不限速、不拍照、不记违章。从最后一排发车，先冲过终点线者胜；对手各有所长（直线 / 弯道 / 卡位 / 穿插 / 全能），也会开氮气；驶离主线可按 <kbd>R</kbd> 回到赛道。${o.car === 'ebike' ? '<br/>你骑的是电鸡：对手也全部换上电鸡——电鸡大赛！' : ''}</div>`
             : ''
         }
         <div class="field"><label>${race ? '发车位置' : '起点'}</label><select data-name="start">${starts
@@ -120,6 +140,7 @@ export class Menu {
           ['sedan', '轿车'],
           ['taxi', '出租车'],
           ['suv', 'SUV'],
+          ['ebike', '电鸡'],
         ])}</div>
         <div class="field"><label title="低画质会减少城市建筑数量（刷新页面后生效）">画质</label>${seg('quality', this.settings.quality, [
           ['low', '低'],
@@ -146,7 +167,8 @@ export class Menu {
             this.onSettings({ quality: v as Quality });
           } else if (name === 'raceRivals') o.raceRivals = Number(v);
           else (o as unknown as Record<string, string>)[name] = v;
-          if (name === 'line' || name === 'mode') this.showMain();
+          // (the race note tells about the e-bike race)
+          if (name === 'line' || name === 'mode' || (name === 'car' && o.mode === 'race')) this.showMain();
           else {
             segEl.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
           }
@@ -168,16 +190,23 @@ export class Menu {
   showHelp(back: () => void) {
     this.el.innerHTML = `<div class="card"><h1>操作说明</h1><div class="help">
       <kbd>W</kbd>/<kbd>↑</kbd> 油门　<kbd>S</kbd>/<kbd>↓</kbd> 刹车（停稳后长按倒车）<br/>
-      <kbd>A</kbd>/<kbd>D</kbd> 或 <kbd>←</kbd>/<kbd>→</kbd> 转向　<kbd>空格</kbd> 手刹<br/>
+      <kbd>A</kbd>/<kbd>D</kbd> 或 <kbd>←</kbd>/<kbd>→</kbd> 转向　<kbd>空格</kbd> 手刹　<kbd>Shift</kbd>/<kbd>N</kbd> 氮气加速<br/>
       <kbd>Q</kbd>/<kbd>E</kbd> 左/右转向灯（变道前请打灯）　<kbd>X</kbd> 双闪<br/>
       <kbd>C</kbd> 切换视角　<kbd>V</kbd> 回头看　<kbd>L</kbd> 大灯　<kbd>B</kbd> 喇叭<br/>
       <kbd>M</kbd> 全图　<kbd>R</kbd> 回到车道　<kbd>Esc</kbd> 暂停<br/>
-      支持手柄（RT 油门 / LT 刹车 / 左摇杆转向）和触屏。<br/><br/>
+      支持手柄（RT 油门 / LT 刹车 / 左摇杆转向 / A 或 RB 氮气）和触屏。<br/><br/>
+      <b>氮气</b>：速度表左侧的 N₂ 槽随时间慢慢恢复；超车、擦身而过（不碰到对方）、紧跟前车吃尾流都能额外补充。
+      槽内至少要有一小截才能点燃，用光后需松开按键再按。<br/><br/>
       <b>拟真规则</b>：内环路限速 60 km/h，弯道与匝道 30–40 km/h；沿线设有定点测速与区间测速；
       驶过导流线、压实线变道、碰撞护栏都会被记录。部分出入口位于<b>左侧</b>，请留意指路标志。
       驶入出口匝道到达地面道路即完成行程，可选择换线继续。<br/><br/>
       <b>竞速模式</b>：与 AI 车手在内环路上比赛，无视一切交通法规（不限速、不拍照、不记违章），
       车辆换上竞速调校。倒数结束后起步，先跑完赛程者胜；驶离主线可按 <kbd>R</kbd> 回到赛道。
+      对手各有所长：<b>直线</b>（极速高、弯道弱）、<b>弯道</b>（抓地强、刹车晚）、<b>卡位</b>（你追上来时会变道挡路）、
+      <b>穿插</b>（车流中见缝插针）、<b>全能</b>（留着氮气最后冲刺），他们也会用氮气。比赛中车流会给高速逼近的赛车让道。<br/><br/>
+      <b>电动车（电鸡）</b>：极速约 55 km/h，起步快、过弯会压弯，能在车道线之间穿行，但一撞就会摔车。选电鸡参加竞速，对手也都骑电鸡。
+      现实中电动车禁止驶入内环路，请勿模仿。<br/><br/>
+      <b>东濠涌高架</b>：双层高架（上层北行、下层南行，限速 40），从内环路出口驶入，另一端重新汇入内环路。
     </div><button class="primary" data-act="back">返 回</button></div>`;
     this.el.classList.remove('hidden');
     this.el.querySelector('[data-act="back"]')!.addEventListener('click', back);

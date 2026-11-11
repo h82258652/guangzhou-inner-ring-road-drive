@@ -24,6 +24,8 @@ export interface DeckHit {
   d: number;
   /** deck surface height */
   y: number;
+  /** lowest deck surface of this edge within the queried disc (a ramp may climb across it) */
+  yMin: number;
   bl: number;
   br: number;
 }
@@ -91,9 +93,14 @@ export class DeckIndex {
           const br = e.br[i] + (e.br[i + 1] - e.br[i]) * t;
           if (d + r <= bl - margin || d - r >= br + margin) continue;
           const dist = Math.abs(d - (bl + br) / 2);
+          const y = e.y[i] + (e.y[i + 1] - e.y[i]) * t;
           const prev = out.get(e);
-          if (prev && prev.dist <= dist) continue;
-          out.set(e, { edge: e, s: (i + t) * e.ds, d, y: e.y[i] + (e.y[i + 1] - e.y[i]) * t, bl, br, dist });
+          const yMin = Math.min(prev?.yMin ?? Infinity, e.y[i], e.y[i + 1]);
+          if (prev && prev.dist <= dist) {
+            prev.yMin = yMin;
+            continue;
+          }
+          out.set(e, { edge: e, s: (i + t) * e.ds, d, y, yMin, bl, br, dist });
         }
       }
     return [...out.values()];

@@ -1,13 +1,21 @@
 /**
- * Procedural vehicle models (no external brands): lofted body, glass cabin,
- * wheels, lights and Guangzhou licence plates (粤A). Local frame: +X forward,
- * +Y up, +Z right; origin on the ground at the vehicle centre.
+ * Procedural vehicle models (no external brands) and Guangzhou licence plates (粤A).
+ * Cars: lofted hull with wheel arches and wells, glasshouse with tumblehome, glass
+ * and pillars, draped light clusters, grille, bumpers, mirrors, handles, shut lines,
+ * lathed wheels with spoked rims (models/Car*.ts). The e-bike ("电鸡") with its rider
+ * is built in models/Ebike.ts and models/Rider.ts. Local frame: +X forward, +Y up,
+ * +Z right; origin on the ground at the vehicle centre.
  */
 import * as THREE from 'three';
-import { MeshBuilder } from '../world/MeshBuilder';
 import { mulberry32 } from '../shared/math';
+import { buildCar, type CabinInfo } from './models/Car';
+import { designFor } from './models/CarDesign';
+import { addWheel, buildEbike, EBIKE } from './models/Ebike';
+import { Part } from './models/Kit';
+import type { RiderPose } from './models/Rider';
+import { wheelPart } from './models/Wheel';
 
-export type VehicleKind = 'sedan' | 'suv' | 'taxi' | 'mpv' | 'hatch' | 'bus' | 'van';
+export type VehicleKind = 'sedan' | 'suv' | 'taxi' | 'mpv' | 'hatch' | 'bus' | 'van' | 'ebike';
 
 export interface VehicleParams {
   kind: VehicleKind;
@@ -15,7 +23,9 @@ export interface VehicleParams {
   width: number;
   height: number;
   clearance: number;
+  /** belt line (bottom of the side windows) */
   belt: number;
+  /** bonnet height at the windscreen */
   hood: number;
   /** cabin start/end as fraction of half length (-1 rear .. 1 front) */
   cabinRear: number;
@@ -35,261 +45,166 @@ export const VEHICLES: Record<VehicleKind, VehicleParams> = {
   mpv: { kind: 'mpv', length: 5.0, width: 1.88, height: 1.82, clearance: 0.17, belt: 1.02, hood: 0.95, cabinRear: -0.95, cabinFront: 0.5, roofRear: -0.9, roofFront: 0.22, wheelBase: 3.0, wheelRadius: 0.33, boxy: 0.75 },
   van: { kind: 'van', length: 5.3, width: 1.95, height: 2.2, clearance: 0.18, belt: 1.05, hood: 1.0, cabinRear: -0.98, cabinFront: 0.6, roofRear: -0.98, roofFront: 0.35, wheelBase: 3.2, wheelRadius: 0.34, boxy: 0.95 },
   bus: { kind: 'bus', length: 12, width: 2.5, height: 3.15, clearance: 0.3, belt: 1.25, hood: 1.2, cabinRear: -0.99, cabinFront: 0.995, roofRear: -0.99, roofFront: 0.98, wheelBase: 6.0, wheelRadius: 0.5, boxy: 1 },
+  // collision box of the e-bike with its rider (the rider's helmet tops out at the height)
+  ebike: { kind: 'ebike', length: 1.84, width: 0.72, height: 1.72, clearance: 0.12, belt: 0.8, hood: 1.0, cabinRear: -1, cabinFront: 1, roofRear: -1, roofFront: 1, wheelBase: 1.28, wheelRadius: 0.24, boxy: 0 },
 };
 
+/** A wheel position; `geometry` is set when the wheels are built separately (animated), else null (merged into trim). */
+export interface WheelSlot {
+  /** hub centre in body space */
+  pos: THREE.Vector3;
+  /** +1 right (geometry's outer face +Z as built), -1 left (turn the geometry by PI about Y) */
+  side: 1 | -1;
+  /** front (steered) wheel */
+  steer: boolean;
+  radius: number;
+  /** wheel centred on its hub, axle along Z, outer face +Z (trim attributes) */
+  geometry: THREE.BufferGeometry | null;
+}
+
 export interface VehicleGeometry {
-  body: THREE.BufferGeometry; // paint (vertex colour white => instance colour)
-  trim: THREE.BufferGeometry; // glass, tyres, rims, bumpers (vertex colours)
-  head: THREE.BufferGeometry; // headlights
-  tail: THREE.BufferGeometry; // tail/brake lights
+  body: THREE.BufferGeometry; // paint (white => instance / material colour)
+  trim: THREE.BufferGeometry; // glass, tyres, rims, plastics, chrome (vertex colours + aMat: roughness, metalness, emission)
+  head: THREE.BufferGeometry; // headlights (vertex colour = relative intensity, DRL lines)
+  tail: THREE.BufferGeometry; // tail/brake lights (vertex colour = relative intensity, LED lines)
   ind: THREE.BufferGeometry; // turn indicators (aSide attribute: -1 left, 1 right)
-  plate: THREE.BufferGeometry; // licence plate quads (uv mapped)
+  plate: THREE.BufferGeometry; // licence plate quads (uv mapped); empty for the far LOD
   params: VehicleParams;
+  lod: 'near' | 'far';
+  wheels: WheelSlot[];
+  /** tailpipe tips (body space) for nitro flames; the e-bike's rear hub motor */
+  exhausts: THREE.Vector3[];
+  /** camera anchors (body space): bonnet camera and driver's / rider's eye */
+  cam: { hood: THREE.Vector3; cockpit: THREE.Vector3 };
+  /** headlight spot position (body space) */
+  headlight: THREE.Vector3;
+  /** cockpit anchor points (cars) */
+  cabin?: CabinInfo;
+  /** e-bike only: delivery box shell (white, tinted), rider (vertex colours) and rider jacket + helmet shell (white, tinted) */
+  cargo?: THREE.BufferGeometry;
+  rider?: THREE.BufferGeometry;
+  riderPaint?: THREE.BufferGeometry;
+  riderPose?: RiderPose;
+  /** e-bike steering parts (animated builds): turn about `axis` through `pivot` */
+  steer?: { body: THREE.BufferGeometry; trim: THREE.BufferGeometry; head: THREE.BufferGeometry; pivot: THREE.Vector3; axis: THREE.Vector3 };
 }
 
-const GLASS = new THREE.Color(0.06, 0.08, 0.1);
-const TYRE = new THREE.Color(0.05, 0.05, 0.05);
-const RIM = new THREE.Color(0.62, 0.64, 0.66);
-const PLASTIC = new THREE.Color(0.08, 0.08, 0.085);
-const CHROME = new THREE.Color(0.75, 0.76, 0.78);
-
-/** Lofted closed sections: sections[k] has the same number of points (y,z) at x = xs[k]. */
-function loft(b: MeshBuilder, xs: number[], sections: [number, number][][], color?: THREE.Color) {
-  const n = sections[0].length;
-  const rows: number[][] = [];
-  for (let k = 0; k < xs.length; k++) {
-    const sec = sections[k];
-    const row: number[] = [];
-    for (let i = 0; i < n; i++) {
-      const [y, z] = sec[i];
-      // approximate normal from section neighbours
-      const p = sec[(i - 1 + n) % n];
-      const q = sec[(i + 1) % n];
-      let ny = -(q[1] - p[1]);
-      let nz = q[0] - p[0];
-      const l = Math.hypot(ny, nz) || 1;
-      ny /= l;
-      nz /= l;
-      // x component from neighbouring stations
-      const ka = Math.max(0, k - 1);
-      const kb = Math.min(xs.length - 1, k + 1);
-      const ra = Math.hypot(...sections[ka][i]);
-      const rb = Math.hypot(...sections[kb][i]);
-      const nx = xs[kb] !== xs[ka] ? -((rb - ra) / (xs[kb] - xs[ka])) * 0.5 : 0;
-      const nl = Math.hypot(nx, ny, nz) || 1;
-      row.push(b.vertex(xs[k], y, z, nx / nl, ny / nl, nz / nl, i / n, k / xs.length, color));
-    }
-    rows.push(row);
-  }
-  for (let k = 1; k < rows.length; k++) {
-    for (let i = 0; i < n; i++) {
-      const j = (i + 1) % n;
-      b.quad(rows[k - 1][i], rows[k - 1][j], rows[k][j], rows[k][i]);
-    }
-  }
-  // end caps (fan)
-  for (const k of [0, rows.length - 1]) {
-    const cx = xs[k];
-    let cy = 0;
-    let cz = 0;
-    for (const [y, z] of sections[k]) {
-      cy += y / n;
-      cz += z / n;
-    }
-    const nx = k === 0 ? -1 : 1;
-    const c = b.vertex(cx, cy, cz, nx, 0, 0, 0.5, 0.5, color);
-    const ring = sections[k].map(([y, z]) => b.vertex(cx, y, z, nx, 0, 0, 0, 0, color));
-    for (let i = 0; i < n; i++) {
-      const j = (i + 1) % n;
-      if (k === 0) b.tri(c, ring[j], ring[i]);
-      else b.tri(c, ring[i], ring[j]);
-    }
-  }
+export interface BuildOptions {
+  /** 'near' (default, detailed) or 'far' (≤ ~1000 triangles) */
+  lod?: 'near' | 'far';
+  /**
+   * Separate moving parts: wheels (then `wheels[i].geometry` is set and trim has no wheels), the
+   * e-bike's steering parts (`steer`) and the rider's arms (left out, posed at runtime).
+   */
+  animated?: boolean;
 }
 
-/** Rounded rectangle section (y from y0 to y1, half widths wBottom..wTop) as closed polyline, CCW seen from +X. */
-function roundedSection(y0: number, y1: number, wBot: number, wTop: number, r: number, segs = 3): [number, number][] {
-  const pts: [number, number][] = [];
-  const corner = (cy: number, cz: number, a0: number, a1: number) => {
-    for (let s = 0; s <= segs; s++) {
-      const a = a0 + ((a1 - a0) * s) / segs;
-      pts.push([cy + Math.sin(a) * r, cz + Math.cos(a) * r]);
-    }
-  };
-  const rr = Math.min(r, (y1 - y0) / 2.2, wBot * 0.45);
-  r = rr;
-  // start bottom right, go up the right side, across the top to the left, down, across bottom
-  corner(y0 + r, wBot - r, -Math.PI / 2, 0);
-  corner(y1 - r, wTop - r, 0, Math.PI / 2);
-  corner(y1 - r, -wTop + r, Math.PI / 2, Math.PI);
-  corner(y0 + r, -wBot + r, Math.PI, (3 * Math.PI) / 2);
-  return pts;
-}
-
-export function buildVehicleGeometry(P: VehicleParams): VehicleGeometry {
-  const body = new MeshBuilder();
-  const trim = new MeshBuilder();
-  const head = new MeshBuilder();
-  const tail = new MeshBuilder();
-  const plate = new MeshBuilder();
-  const L2 = P.length / 2;
-  const W2 = P.width / 2;
-  const N = 18;
-  const xs: number[] = [];
-  const lower: [number, number][][] = [];
-  for (let k = 0; k <= N; k++) {
-    const t = -1 + (2 * k) / N;
-    const x = t * L2;
-    const endRound = 1 - Math.pow(Math.abs(t), 6 + P.boxy * 10) * (0.55 - P.boxy * 0.4);
-    const w = W2 * endRound;
-    // top of the lower body: hood at the front, deck at the rear
-    let top = P.belt;
-    if (t > P.cabinFront) top = P.belt + (P.hood - P.belt) * Math.min(1, (t - P.cabinFront) / (1 - P.cabinFront)) - Math.pow(Math.max(0, t - 0.85) / 0.15, 2) * 0.12;
-    if (t < P.cabinRear) top = P.belt - Math.pow((P.cabinRear - t) / (1 + P.cabinRear + 1e-6), 2) * 0.08;
-    let bottom = P.clearance + Math.pow(Math.max(0, Math.abs(t) - 0.75) / 0.25, 2) * 0.12;
-    if (P.kind === 'bus') bottom = P.clearance;
-    xs.push(x);
-    lower.push(roundedSection(bottom, top, w * 0.96, w, 0.12 + P.boxy * 0.05, 3));
-  }
-  loft(body, xs, lower);
-
-  // cabin (greenhouse) — glass with painted roof
-  const cxs: number[] = [];
-  const csec: [number, number][][] = [];
-  const M = 14;
-  for (let k = 0; k <= M; k++) {
-    const t = P.cabinRear + ((P.cabinFront - P.cabinRear) * k) / M;
-    const x = t * L2;
-    let roof: number;
-    if (t > P.roofFront) roof = P.height - ((t - P.roofFront) / (P.cabinFront - P.roofFront)) * (P.height - P.belt);
-    else if (t < P.roofRear) roof = P.height - ((P.roofRear - t) / (P.roofRear - P.cabinRear + 1e-6)) * (P.height - P.belt);
-    else roof = P.height;
-    roof = Math.max(P.belt + 0.02, roof);
-    const w = W2 * (1 - Math.pow(Math.abs(t), 8) * 0.3);
-    const wBot = w - 0.03;
-    const wTop = w - 0.12 - (1 - P.boxy) * 0.12;
-    cxs.push(x);
-    csec.push(roundedSection(P.belt - 0.01, roof, wBot, wTop, 0.08 + P.boxy * 0.04, 2));
-  }
-  loft(trim, cxs, csec, GLASS);
-  // painted roof panel slightly above the glass
-  {
-    const rx0 = P.roofRear * L2 + 0.05;
-    const rx1 = P.roofFront * L2 - 0.05;
-    const wTop = W2 - 0.15 - (1 - P.boxy) * 0.12;
-    const y = P.height + 0.006;
-    const a = body.vertex(rx0, y, -wTop, 0, 1, 0, 0, 0);
-    const bb = body.vertex(rx1, y, -wTop, 0, 1, 0, 1, 0);
-    const c = body.vertex(rx1, y, wTop, 0, 1, 0, 1, 1);
-    const d = body.vertex(rx0, y, wTop, 0, 1, 0, 0, 1);
-    body.quad(a, d, c, bb);
-    // B/C pillars as body-coloured strips on the cabin sides
-    if (P.kind !== 'bus') {
-      const pillars = P.kind === 'mpv' || P.kind === 'van' || P.kind === 'suv' ? [-0.45, 0.0] : [-0.12];
-      for (const pt of pillars) {
-        const px = pt * L2;
-        for (const side of [-1, 1]) {
-          const zz = side * (W2 - 0.04);
-          const zt = side * (wTop + 0.02);
-          const v0 = body.vertex(px - 0.06, P.belt, zz, 0, 0, side, 0, 0);
-          const v1 = body.vertex(px + 0.06, P.belt, zz, 0, 0, side, 0, 0);
-          const v2 = body.vertex(px + 0.06, P.height - 0.02, zt, 0, 0, side, 0, 0);
-          const v3 = body.vertex(px - 0.06, P.height - 0.02, zt, 0, 0, side, 0, 0);
-          if (side > 0) body.quad(v0, v1, v2, v3);
-          else body.quad(v0, v3, v2, v1);
-        }
-      }
-    }
-  }
-
-  // bumpers / sills (dark plastic)
-  boxAt(trim, P.length / 2 - 0.08, P.clearance + 0.12, 0, 0.16, 0.18, P.width * 0.94, PLASTIC);
-  boxAt(trim, -P.length / 2 + 0.08, P.clearance + 0.12, 0, 0.16, 0.2, P.width * 0.94, PLASTIC);
-  // grille
-  if (P.kind !== 'bus') boxAt(trim, P.length / 2 - 0.02, P.hood - 0.25, 0, 0.04, 0.16, P.width * 0.42, P.kind === 'taxi' ? CHROME : PLASTIC);
-
-  // wheels
-  const wr = P.wheelRadius;
-  const wheelX = P.wheelBase / 2;
-  const axles = P.kind === 'bus' ? [wheelX + 0.4, -wheelX + 0.6] : [wheelX, -wheelX];
-  for (const ax of axles)
-    for (const side of [-1, 1]) {
-      wheel(trim, ax, wr, side * (W2 - 0.14), side, wr);
-    }
-
-  // lights: lenses follow the rounded body ends; amber indicators sit outboard and wrap round the corners
-  const hy = P.kind === 'bus' ? 0.7 : P.hood - 0.2;
-  const ty = P.kind === 'bus' ? 0.9 : P.belt - 0.17;
-  const ind = new MeshBuilder();
-  const shellB = new MeshBuilder();
-  loft(shellB, xs, lower);
-  const shell = new THREE.Mesh(shellB.build()!, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
-  for (const side of [-1, 1]) {
-    const zr = (a: number, b: number): [number, number] => (side > 0 ? [a * W2, b * W2] : [-b * W2, -a * W2]);
-    lensPatch(head, shell, L2, 1, hy - 0.08, hy + 0.08, ...zr(0.46, 0.86));
-    lensPatch(tail, shell, L2, -1, ty - 0.07, ty + 0.07, ...zr(0.5, 0.86));
-    lensPatch(ind, shell, L2, 1, hy - 0.06, hy + 0.04, ...zr(0.86, 0.93), side);
-    lensPatch(ind, shell, L2, -1, ty - 0.07, ty + 0.07, ...zr(0.86, 0.93), side);
-  }
-  shell.geometry.dispose();
-  // licence plates (front and rear)
-  plateQuad(plate, P.length / 2 + 0.012, P.clearance + 0.3, 1);
-  plateQuad(plate, -P.length / 2 - 0.012, P.clearance + 0.38, -1);
-
-  // taxi roof sign
-  if (P.kind === 'taxi') boxAt(trim, -0.15, P.height + 0.12, 0, 0.32, 0.22, 0.75, new THREE.Color(0.95, 0.95, 0.9));
-
+export function buildVehicleGeometry(P: VehicleParams, opts: BuildOptions = {}): VehicleGeometry {
+  const lod = opts.lod ?? 'near';
+  const animated = !!opts.animated;
+  if (P.kind === 'ebike') return buildEbikeGeometry(P, lod, animated);
+  const c = buildCar(P, lod, animated);
+  const wheel = c.wheel ? c.wheel.build({ color: true }) : null;
+  const D = c.design;
   return {
-    body: body.build()!,
-    trim: trim.build()!,
-    head: head.build()!,
-    tail: tail.build()!,
-    ind: ind.build('aSide')!,
-    plate: plate.build()!,
+    body: c.body.build(),
+    trim: c.trim.build({ color: true }),
+    head: c.head.build({ color: true }),
+    tail: c.tail.build({ color: true }),
+    ind: c.ind.build({ side: true }),
+    plate: c.plate.build(),
     params: P,
+    lod,
+    wheels: c.wheels.map((w) => ({ ...w, geometry: wheel })),
+    exhausts: c.exhausts,
+    cam: c.cam,
+    headlight: new THREE.Vector3(D.L2 - 0.25, (D.head.yIn[0] + D.head.yOut[1]) / 2, 0),
+    cabin: c.cabin,
   };
 }
 
-const lensRay = new THREE.Raycaster();
-const lensOrigin = new THREE.Vector3();
-const lensDir = new THREE.Vector3();
+function buildEbikeGeometry(P: VehicleParams, lod: 'near' | 'far', animated: boolean): VehicleGeometry {
+  const e = buildEbike(lod, animated, !animated);
+  let wf: THREE.BufferGeometry | null = null;
+  let wr: THREE.BufferGeometry | null = null;
+  if (animated) {
+    wf = wheelPart(new Part('wheel', true), e.wheelF).build({ color: true });
+    wr = wheelPart(new Part('wheel', true), e.wheelR).build({ color: true });
+  } else {
+    addWheel(e.trim, e.wheelF, EBIKE.axleF);
+    addWheel(e.trim, e.wheelR, EBIKE.axleR);
+  }
+  const pose = e.pose;
+  return {
+    body: e.body.build(),
+    trim: e.trim.build({ color: true }),
+    head: e.head.build({ color: true }),
+    tail: e.tail.build({ color: true }),
+    ind: e.ind.build({ side: true }),
+    plate: e.plate.build(),
+    params: P,
+    lod,
+    wheels: [
+      { pos: new THREE.Vector3(EBIKE.axleF, EBIKE.wr, 0), side: 1, steer: true, radius: EBIKE.wr, geometry: wf },
+      { pos: new THREE.Vector3(EBIKE.axleR, EBIKE.wr, 0), side: 1, steer: false, radius: EBIKE.wr, geometry: wr },
+    ],
+    exhausts: [new THREE.Vector3(EBIKE.axleR, EBIKE.wr, 0.07)],
+    cam: vehicleCams('ebike'),
+    headlight: EBIKE.headlight.clone(),
+    cargo: e.cargo.build({ color: true }),
+    rider: e.rider.build({ color: true }),
+    riderPaint: e.riderPaint.build({ color: true }),
+    riderPose: pose,
+    steer: animated
+      ? { body: e.steerBody.build(), trim: e.steerTrim.build({ color: true }), head: e.steerHead.build({ color: true }), pivot: EBIKE.pivot.clone(), axis: EBIKE.axis.clone() }
+      : undefined,
+  };
+}
 
 /**
- * Light lens draped over the body end between heights y0..y1 and lateral z0..z1 (z0 < z1):
- * each vertex is projected onto the body shell along the car axis and lifted off the paint.
+ * Camera anchors in body space without building the geometry: `hood` just above the bonnet in front
+ * of the windscreen (e-bike: above the headlight), `cockpit` at the driver's eye (left-hand drive;
+ * e-bike: the rider's eye).
  */
-function lensPatch(b: MeshBuilder, shell: THREE.Mesh, L2: number, dir: number, y0: number, y1: number, z0: number, z1: number, extra?: number) {
-  const NZ = 6;
-  const NY = 2;
-  const grid: number[][] = [];
-  for (let j = 0; j <= NZ; j++) {
-    const z = z0 + ((z1 - z0) * j) / NZ;
-    const col: number[] = [];
-    for (let r = 0; r <= NY; r++) {
-      const y = y0 + ((y1 - y0) * r) / NY;
-      lensRay.set(lensOrigin.set(dir * (L2 + 1), y, z), lensDir.set(-dir, 0, 0));
-      const hit = lensRay.intersectObject(shell)[0];
-      let x = dir * L2;
-      let nx = dir;
-      let ny = 0;
-      let nz = 0;
-      if (hit?.face) {
-        x = hit.point.x;
-        const n = hit.face.normal;
-        const flip = n.x * dir + n.z * Math.sign(z) < 0 ? -1 : 1;
-        nx = n.x * flip;
-        ny = n.y * flip;
-        nz = n.z * flip;
-      }
-      col.push(b.vertex(x + nx * 0.006, y + ny * 0.006, z + nz * 0.006, nx, ny, nz, j / NZ, r / NY, undefined, extra));
-    }
-    grid.push(col);
-  }
-  for (let j = 0; j < NZ; j++)
-    for (let r = 0; r < NY; r++) {
-      if (dir > 0) b.quad(grid[j][r], grid[j][r + 1], grid[j + 1][r + 1], grid[j + 1][r]);
-      else b.quad(grid[j][r], grid[j + 1][r], grid[j + 1][r + 1], grid[j][r + 1]);
-    }
+export function vehicleCams(kind: VehicleKind): { hood: THREE.Vector3; cockpit: THREE.Vector3 } {
+  if (kind === 'ebike') return { hood: new THREE.Vector3(0.47, 1.16, 0), cockpit: new THREE.Vector3(-0.03, 1.6, 0) };
+  const D = designFor(VEHICLES[kind]);
+  const hx = D.cowl - 0.15;
+  const cx = D.roofF - 0.34;
+  return {
+    hood: new THREE.Vector3(hx, D.top(hx) + (D.bus ? 0.5 : 0.22), 0),
+    cockpit: new THREE.Vector3(cx, D.roof(cx) - D.eye, -Math.min(0.38, D.W2 * 0.42)),
+  };
+}
+
+/** Tailpipe tips (e-bike: the rear hub motor) without building the geometry; within ~2 cm of `exhausts`. */
+export function vehicleExhausts(kind: VehicleKind): THREE.Vector3[] {
+  if (kind === 'ebike') return [new THREE.Vector3(EBIKE.axleR, EBIKE.wr, 0.07)];
+  const D = designFor(VEHICLES[kind]);
+  return D.exhausts.map((z) => new THREE.Vector3(-D.L2, D.bot(-D.L2) + 0.06, z));
+}
+
+/**
+ * Trim material: vertex colours with per-vertex roughness / metalness / emission from the aMat
+ * attribute (glass, chrome, rubber, LEDs in one draw call).
+ */
+export function trimMaterial(params: THREE.MeshStandardMaterialParameters = {}) {
+  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, metalness: 1, ...params });
+  m.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute vec3 aMat;\nvarying vec3 vMat;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvMat = aMat;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vMat;')
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor *= vMat.x;')
+      .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\nmetalnessFactor *= vMat.y;')
+      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += diffuseColor.rgb * vMat.z;');
+  };
+  m.customProgramCacheKey = () => 'vehicle-trim';
+  return m;
+}
+
+/** Unlit lens material for head / tail lights; the colour (or instance colour) sets the brightness. */
+export function lensMaterial(color: THREE.ColorRepresentation = 0xffffff) {
+  return new THREE.MeshBasicMaterial({ color, vertexColors: true, toneMapped: false });
 }
 
 /**
@@ -312,48 +227,6 @@ export function indicatorMaterial(mode: 'instanced' | 'uniform') {
   };
   material.customProgramCacheKey = () => 'indicator-' + mode;
   return { material, uniforms };
-}
-
-function boxAt(b: MeshBuilder, cx: number, cy: number, cz: number, lx: number, ly: number, lz: number, color: THREE.Color) {
-  const g = new THREE.BoxGeometry(lx, ly, lz);
-  g.translate(cx, cy, cz);
-  appendGeometry(b, g, color);
-}
-
-function wheel(b: MeshBuilder, x: number, r: number, z: number, side: number, y: number) {
-  const tyre = new THREE.CylinderGeometry(r, r, 0.23, 18, 1);
-  tyre.rotateX(Math.PI / 2);
-  tyre.translate(x, y, z);
-  appendGeometry(b, tyre, TYRE);
-  const rim = new THREE.CylinderGeometry(r * 0.66, r * 0.66, 0.02, 12, 1);
-  rim.rotateX(Math.PI / 2);
-  rim.translate(x, y, z + side * 0.118);
-  appendGeometry(b, rim, RIM);
-}
-
-function appendGeometry(b: MeshBuilder, g: THREE.BufferGeometry, color: THREE.Color) {
-  const p = g.getAttribute('position');
-  const n = g.getAttribute('normal');
-  const u = g.getAttribute('uv');
-  const base = b.vertexCount;
-  for (let i = 0; i < p.count; i++) b.vertex(p.getX(i), p.getY(i), p.getZ(i), n.getX(i), n.getY(i), n.getZ(i), u ? u.getX(i) : 0, u ? u.getY(i) : 0, color);
-  const idx = g.index!;
-  for (let i = 0; i < idx.count; i += 3) b.tri(base + idx.getX(i), base + idx.getX(i + 1), base + idx.getX(i + 2));
-}
-
-function plateQuad(b: MeshBuilder, x: number, y: number, dir: number) {
-  const w = 0.44;
-  const h = 0.14;
-  // u runs from the viewer's left to right for both plates: someone looking at the
-  // front plate faces -X and has +Z on their left; behind the car +Z is on the right
-  const z0 = dir > 0 ? w / 2 : -w / 2;
-  const z1 = -z0;
-  const a = b.vertex(x, y - h / 2, z0, dir, 0, 0, 0, 0);
-  const c = b.vertex(x, y - h / 2, z1, dir, 0, 0, 1, 0);
-  const d = b.vertex(x, y + h / 2, z1, dir, 0, 0, 1, 1);
-  const e = b.vertex(x, y + h / 2, z0, dir, 0, 0, 0, 1);
-  // counter-clockwise as seen from the viewer (face normal along dir)
-  b.quad(a, c, d, e);
 }
 
 /* ---------------- licence plates ---------------- */

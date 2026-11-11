@@ -4,6 +4,7 @@ import { loadNetwork } from './helpers';
 import { newFrame, type Edge } from '../src/road/Network';
 import { type Car, Traffic, type PlayerProxy } from '../src/traffic/Traffic';
 import type { LineId } from '../src/shared/types';
+import { fromLeftEdge } from '../src/race/RaceDriver';
 
 const net = loadNetwork();
 
@@ -37,7 +38,9 @@ function simulate(line: LineId, seconds: number) {
       const p = prev.get(c.id);
       if (!p) continue;
       if (p.kind === 'main' && exitEdges.has(c.edge.id)) out.exitsTaken++;
-      if (exitEdges.has(p.id) && c.edge.kind === 'main' && c.edge.line === exitEdges.get(p.id)!.line) out.exitsAbandoned++;
+      // (exits onto 东濠涌高架 do lead back onto the same line, at the far end of the viaduct)
+      const x = exitEdges.get(p.id);
+      if (x && x.terminals.length && c.edge.kind === 'main' && c.edge.line === x.line) out.exitsAbandoned++;
       if (entranceEdges.has(p.id) && c.edge.kind === 'main') {
         out.merges++;
         joined.push({ id: c.id, from: p.id, t });
@@ -72,6 +75,58 @@ function simulate(line: LineId, seconds: number) {
   out.entrancesWithTraffic = [...passed.values()].filter(Boolean).length;
   return out;
 }
+
+describe('traffic in a race', () => {
+  /** A lone car in the left lane of a straight, three-lane stretch with a racer coming up behind it. */
+  function yieldScenario(racing: boolean) {
+    const traffic = new Traffic(net, { render: false });
+    traffic.density = 'none';
+    traffic.racing = racing;
+    const line: LineId = 'A';
+    const L = net.lines[line].length;
+    const lanesAt = (x: number) => {
+      const a = net.atLineS(line, x);
+      return a.edge.lanesAt(a.s);
+    };
+    // no exit or entrance nearby, three lanes all along
+    let s0 = -1;
+    for (let x = 300; x < L - 800 && s0 < 0; x += 25) {
+      if ([...net.exits, ...net.entrances].some((p) => p.line === line && p.s > x - 150 && p.s < x + 500)) continue;
+      let ok = true;
+      for (let y = -100; y <= 450; y += 10) if (Math.abs(lanesAt(x + y) - 3) > 0.05) ok = false;
+      if (ok) s0 = x;
+    }
+    expect(s0).toBeGreaterThan(0);
+    const at = net.atLineS(line, s0);
+    const make = (traffic as unknown as { makeCar(e: Edge, s: number, lane: number, v: number): Car }).makeCar.bind(traffic);
+    const car = make(at.edge, at.s, 0, 14);
+    car.exit = null;
+    traffic.cars = [car];
+    const f = newFrame();
+    const focus = new THREE.Vector3();
+    let rs = s0 - 70;
+    const dt = 1 / 60;
+    for (let t = 0; t < 7; t += dt) {
+      const cs = net.lineS(car.edge, car.s)!;
+      // the racer closes in at 30 m/s, held up behind the car while it is still in its way
+      const inWay = Math.abs(fromLeftEdge(car.edge, car.s, car.d) - fromLeftEdge(at.edge, at.s, at.edge.laneCenter(at.s, 0))) < 2;
+      const v = inWay && cs - rs < 12 ? car.v : 30;
+      rs += v * dt;
+      const loc = net.atLineS(line, rs);
+      const d = loc.edge.laneCenter(loc.s, 0);
+      loc.edge.frame(loc.s, d, f);
+      focus.set(f.x, loc.edge.yAt(loc.s), f.z);
+      const racer: PlayerProxy = { edge: loc.edge, s: loc.s, d, v, len: 4.7, width: 1.85, x: f.x, z: f.z, heading: Math.atan2(f.tz, f.tx) };
+      traffic.update(dt, racer, focus);
+    }
+    return Math.round((fromLeftEdge(car.edge, car.s, car.d) - car.edge.laneWidth / 2) / car.edge.laneWidth);
+  }
+
+  it('moves over to the right for a racer closing in from behind (only in a race)', () => {
+    expect(yieldScenario(true)).toBe(1);
+    expect(yieldScenario(false)).toBe(0);
+  });
+});
 
 describe('traffic on ramps', () => {
   for (const line of ['A', 'B'] as LineId[]) {

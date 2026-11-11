@@ -34,6 +34,42 @@ test('loads the city, starts a drive on line A and accelerates', async ({ page }
   expect(errors.filter((e) => !/GPU stall|GL Driver Message|software WebGL/i.test(e))).toEqual([]);
 });
 
+interface BikeHandle {
+  state: string;
+  player: { speedKmh: number; dyn: { spec: { electric?: unknown }; boostOut: number } } | null;
+  nitro: { level: number; active: boolean };
+}
+
+test('rides an e-bike ("电鸡") and lights the nitro', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+  await page.goto('/');
+  await page.waitForFunction(() => (window as unknown as { __game?: BikeHandle }).__game?.state === 'menu', null, { timeout: 150_000 });
+  await page.locator('.seg[data-name="mode"] button[data-v="free"]').click();
+  await page.locator('.seg[data-name="traffic"] button[data-v="none"]').click();
+  await page.locator('.seg[data-name="car"] button[data-v="ebike"]').click();
+  await page.locator('select[data-name="start"]').selectOption('main:40');
+  await page.locator('[data-act="start"]').click();
+  await page.waitForFunction(() => (window as unknown as { __game?: BikeHandle }).__game?.state === 'driving');
+  expect(await page.evaluate(() => !!(window as unknown as { __game: BikeHandle }).__game.player!.dyn.spec.electric)).toBe(true);
+  await expect(page.locator('.nitro')).toBeVisible();
+  // the demo autopilot keeps it in lane (and asks for the 60 km/h limit)
+  await page.evaluate(() => ((window as unknown as { __game: { autopilot: boolean } }).__game.autopilot = true));
+  await page.waitForFunction(() => ((window as unknown as { __game: BikeHandle }).__game.player?.speedKmh ?? 0) > 35, null, { timeout: 90_000 });
+  // the limiter holds an e-bike to some 55 km/h...
+  await page.waitForTimeout(4000);
+  expect(await page.evaluate(() => (window as unknown as { __game: BikeHandle }).__game.player!.speedKmh)).toBeLessThan(56.5);
+  // ...until the nitro lifts it
+  await page.keyboard.down('ShiftLeft');
+  await page.waitForFunction(() => (window as unknown as { __game: BikeHandle }).__game.nitro.active, null, { timeout: 10_000 });
+  await page.waitForFunction(() => ((window as unknown as { __game: BikeHandle }).__game.player?.speedKmh ?? 0) > 57.5, null, { timeout: 20_000 });
+  await page.keyboard.up('ShiftLeft');
+  expect(errors.filter((e) => !/GPU stall|GL Driver Message|software WebGL/i.test(e))).toEqual([]);
+});
+
 interface RaceHandle {
   state: string;
   race: { state: string; clock: number; rivals: { car: { dyn: { vx: number } } }[] } | null;

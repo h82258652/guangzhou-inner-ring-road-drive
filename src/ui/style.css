@@ -359,9 +359,91 @@ select {
   width: 100%;
   height: 100%;
 }
+/* nitro gauge: a vertical tube left of the speedometer */
+.nitro {
+  position: absolute;
+  right: 238px;
+  bottom: 28px;
+  width: 24px;
+  height: 160px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+}
+.nitro .tube {
+  position: relative;
+  flex: 1;
+  width: 14px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(10, 14, 18, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+.nitro .fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 0;
+  background: linear-gradient(to top, #1f5fff, #3fb4ff 60%, #8fe9ff);
+}
+.nitro .lbl {
+  font-size: 13px;
+  font-weight: bold;
+  color: #7fb6d8;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+.nitro.ready .lbl {
+  color: #8fe9ff;
+}
+.nitro.ready .tube {
+  border-color: rgba(143, 233, 255, 0.75);
+}
+.nitro.active .tube {
+  border-color: #fff;
+  box-shadow: 0 0 14px rgba(80, 190, 255, 0.95);
+}
+.nitro.active .fill {
+  animation: nitroFlicker 0.12s infinite alternate;
+}
+.nitro.active .lbl {
+  color: #fff;
+}
+@keyframes nitroFlicker {
+  to {
+    filter: brightness(1.6);
+  }
+}
+.nitro .pop {
+  position: absolute;
+  bottom: 100%;
+  right: 0;
+  white-space: nowrap;
+  font-size: 15px;
+  font-weight: bold;
+  color: #8fe9ff;
+  text-shadow: 0 0 8px rgba(30, 120, 255, 0.9), 0 1px 3px #000;
+  animation: nitroPop 1.3s ease-out forwards;
+}
+@keyframes nitroPop {
+  from {
+    transform: translateY(10px);
+    opacity: 0;
+  }
+  15% {
+    transform: translateY(0);
+    opacity: 1;
+  }
+  to {
+    transform: translateY(-46px);
+    opacity: 0;
+  }
+}
 .limit {
   position: absolute;
-  right: 240px;
+  right: 274px;
   bottom: 34px;
   width: 66px;
   height: 66px;
@@ -577,6 +659,14 @@ select {
 .standing .n {
   flex: 1;
 }
+.standing .t {
+  margin-left: 5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--muted);
+  font-size: 0.82em;
+}
 .standing .g {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -666,6 +756,16 @@ select {
   height: 54px;
   border-radius: 50%;
 }
+.touch .nos {
+  right: 16px;
+  bottom: 382px;
+  width: 80px;
+  height: 56px;
+  font-weight: bold;
+  color: #8fe9ff;
+  background: rgba(40, 120, 255, 0.22);
+  border-color: rgba(143, 233, 255, 0.55);
+}
 
 .hidden {
   display: none !important;
@@ -678,8 +778,13 @@ select {
     right: 10px;
     bottom: 10px;
   }
+  .nitro {
+    right: 164px;
+    bottom: 14px;
+    height: 120px;
+  }
   .limit {
-    right: 166px;
+    right: 196px;
     bottom: 18px;
     width: 52px;
     height: 52px;

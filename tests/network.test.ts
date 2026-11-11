@@ -88,6 +88,53 @@ describe('road network data', () => {
     expect(net.exits.filter((e) => !e.code).map((e) => e.names[0])).toEqual(['大沙头路']);
   });
 
+  it('models 东濠涌高架 as a double-deck viaduct leading back onto the ring', () => {
+    const decks: Record<string, { e: (typeof net.edges)[number]; s: number }[]> = {};
+    for (const [code, line, dir] of [
+      ['A12', 'A', '北行'],
+      ['B4', 'B', '南行'],
+    ] as const) {
+      const x = net.exits.find((e) => e.code === code)!;
+      expect(x.terminals).toEqual([]);
+      // follow the ramps from the exit until they join the ring again
+      let e = net.edges[x.edge];
+      let len = 0;
+      const names = new Set<string>();
+      const samples: { e: typeof e; s: number }[] = [];
+      for (let k = 0; k < 20 && e.kind === 'ramp'; k++) {
+        for (let s = 0; s < e.length; s += 5) {
+          names.add(net.nameAt(e, s));
+          if (net.nameAt(e, s).startsWith('东濠涌高架')) samples.push({ e, s });
+        }
+        len += e.length;
+        e = e.succ.find((n) => n.kind === 'main') ?? e.succ[0];
+      }
+      expect(e.kind).toBe('main');
+      expect(e.line).toBe(line);
+      expect(len).toBeGreaterThan(3500);
+      expect(names).toContain(`东濠涌高架（${dir}）`);
+      // a city viaduct: 40 km/h, two lanes (apart from the tapers where it leaves the ring)
+      for (const { e: d, s } of samples) expect(d.speedAt(s)).toBeLessThanOrEqual(40);
+      expect(samples.filter(({ e: d, s }) => Math.round(d.lanesAt(s)) === 2).length / samples.length).toBeGreaterThan(0.9);
+      decks[dir] = samples;
+    }
+    // where the decks are stacked the northbound one runs on top, with room for traffic underneath
+    let stacked = 0;
+    const p = { s: 0, d: 0, dist: 0 };
+    for (const { e, s } of decks['北行']) {
+      const f = e.frame(s, 0, { x: 0, y: 0, z: 0, tx: 1, tz: 0, nx: 0, nz: 1, grade: 0 });
+      for (const lo of decks['南行']) {
+        if (Math.hypot(lo.e.x[lo.e.idx(lo.s)] - f.x, lo.e.z[lo.e.idx(lo.s)] - f.z) > 4) continue;
+        lo.e.project(f.x, f.z, lo.s, p, 10);
+        if (Math.abs(p.d) > 3) continue;
+        stacked++;
+        expect(e.yAt(s) - lo.e.yAt(p.s)).toBeGreaterThan(6);
+        break;
+      }
+    }
+    expect(stacked).toBeGreaterThan(100);
+  });
+
   it('speed limits follow the 60 km/h rule with lower limits on curves and ramps', () => {
     for (const e of net.edges) {
       const max = Math.max(...e.speed);

@@ -7,7 +7,8 @@
  */
 import * as THREE from 'three';
 import { type Edge, type RoadNetwork, newFrame, newProjection } from '../road/Network';
-import { buildVehicleGeometry, indicatorMaterial, PAINT_COLORS, plateAtlas, TAXI_COLOR, VEHICLES, type VehicleKind } from '../vehicle/CarModel';
+import { buildVehicleGeometry, PAINT_COLORS, plateAtlas, TAXI_COLOR, VEHICLES, type VehicleKind } from '../vehicle/CarModel';
+import { lightsMaterial, shellMaterial, VehicleInstances } from '../vehicle/InstancedVehicles';
 import { clamp, mulberry32 } from '../shared/math';
 import type { ExitFile, LineId } from '../shared/types';
 
@@ -23,6 +24,10 @@ const KINDS: { kind: VehicleKind; w: number }[] = [
   { kind: 'bus', w: 0.03 },
 ];
 const MAX_PER_KIND = 260;
+/** traffic closer than this to the camera is drawn with the detailed model (beyond: the far LOD) */
+const LOD_NEAR = 75;
+/** with a camera, cars further than this outside the view frustum are not drawn (closer ones still cast shadows) */
+const CULL_NEAR = 25;
 const DENSITY: Record<Density, number> = { none: 0, sparse: 4.5, normal: 11, rush: 30 };
 const WINDOW = 1500;
 /** share of drivers leaving at any given exit */
@@ -31,6 +36,8 @@ const EXIT_SHARE = 0.25;
 const RAMP_SPAWN: Record<Density, number> = { none: 0, sparse: 0.25, normal: 0.5, rush: 0.6 };
 /** cars kept on the ramp of the next entrance ahead of the player */
 const RAMP_FEED: Record<Density, number> = { none: 0, sparse: 1, normal: 2, rush: 3 };
+/** ramps at least this long are connecting roads with traffic of their own (东濠涌高架) */
+const CONNECTOR_LEN = 1500;
 
 export interface Car {
   id: number;
@@ -75,6 +82,8 @@ export interface Car {
   meet: EntranceChain | null;
   /** in the acceleration lane, letting the player catch up before merging */
   waitForPlayer: boolean;
+  /** race mode: seconds until the car next checks for a racer to make way for */
+  yieldT: number;
 }
 
 interface EntranceChain {
@@ -104,18 +113,21 @@ export class Traffic {
   readonly group = new THREE.Group();
   cars: Car[] = [];
   density: Density = 'normal';
+  /**
+   * Race mode: the player and the race opponents are racers. Traffic moves over to the right
+   * for a racer closing in from behind and never cuts in front of one.
+   */
+  racing = false;
+  private racers = new Set<object>();
   private nextId = 1;
   private rnd = mulberry32(42);
-  private meshes: {
-    body: THREE.InstancedMesh;
-    trim: THREE.InstancedMesh;
-    head: THREE.InstancedMesh;
-    tail: THREE.InstancedMesh;
-    ind: THREE.InstancedMesh;
-    plate: THREE.InstancedMesh;
-    len: number;
-    width: number;
-  }[] = [];
+  /** per vehicle kind: instanced detailed (0) and far (1) model */
+  private meshes: VehicleInstances[][] = [];
+  private lightsUniforms: ReturnType<typeof lightsMaterial>['uniforms'] | null = null;
+  /** last focus passed to update(): LOD distances when render() gets no camera */
+  private focus = new THREE.Vector3();
+  private frustum = new THREE.Frustum();
+  private viewProj = new THREE.Matrix4();
   private time = 0;
   private buckets = new Map<number, (Car | PlayerProxy)[]>();
   private spawnTimer = 0;
@@ -181,45 +193,20 @@ export class Traffic {
   private initMeshes() {
     const atlas = plateAtlas(64, 7);
     this.plateRows = atlas.rows;
-    const paint = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.35, metalness: 0.45 });
-    const trim = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.4, metalness: 0.3 });
-    const head = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
-    const tail = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
-    const indMat = indicatorMaterial('instanced').material;
-    const plateMat = new THREE.MeshBasicMaterial({ map: atlas.tex });
-    plateMat.onBeforeCompile = (shader) => {
+    const plate = new THREE.MeshBasicMaterial({ map: atlas.tex });
+    plate.onBeforeCompile = (shader) => {
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>', '#include <common>\nattribute vec2 aPlate;')
         .replace('#include <uv_vertex>', `#include <uv_vertex>\nvMapUv = (uv + aPlate) / vec2(${atlas.cols}.0, ${atlas.rows}.0);`);
     };
+    const lights = lightsMaterial();
+    this.lightsUniforms = lights.uniforms;
+    const mats = { shell: shellMaterial(), lights: lights.material, plate };
+    // per kind and level of detail: shell (body + trim, casts shadows), lights and (near) plates
     for (const { kind } of KINDS) {
-      const g = buildVehicleGeometry(VEHICLES[kind]);
-      const mk = (geo: THREE.BufferGeometry, mat: THREE.Material, color: boolean) => {
-        const m = new THREE.InstancedMesh(geo, mat, MAX_PER_KIND);
-        m.count = 0;
-        m.frustumCulled = false;
-        if (color) m.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAX_PER_KIND * 3), 3);
-        this.group.add(m);
-        return m;
-      };
-      const plateGeo = g.plate.clone();
-      plateGeo.setAttribute('aPlate', new THREE.InstancedBufferAttribute(new Float32Array(MAX_PER_KIND * 2), 2));
-      const indGeo = g.ind.clone();
-      indGeo.setAttribute('aInd', new THREE.InstancedBufferAttribute(new Float32Array(MAX_PER_KIND * 2), 2));
-      const body = mk(g.body, paint, true);
-      body.castShadow = true;
-      const trimM = mk(g.trim, trim, false);
-      trimM.castShadow = true;
-      this.meshes.push({
-        body,
-        trim: trimM,
-        head: mk(g.head, head, true),
-        tail: mk(g.tail, tail, true),
-        ind: mk(indGeo, indMat, false),
-        plate: mk(plateGeo, plateMat, false),
-        len: g.params.length,
-        width: g.params.width,
-      });
+      const lods = (['near', 'far'] as const).map((lod) => new VehicleInstances(buildVehicleGeometry(VEHICLES[kind], { lod }), mats, MAX_PER_KIND));
+      for (const l of lods) this.group.add(...l.meshes);
+      this.meshes.push(lods);
     }
   }
 
@@ -279,6 +266,7 @@ export class Traffic {
       rolled: null,
       meet: null,
       waitForPlayer: false,
+      yieldT: 0,
     };
     this.planExit(car);
     this.pose(car);
@@ -314,6 +302,16 @@ export class Traffic {
     car.z = fr.z;
     const latV = clamp(car.dTarget - car.d, -1.1, 1.1);
     car.heading = Math.atan2(fr.tz, fr.tx) + Math.atan2(latV, Math.max(car.v, 3)) * 0.8;
+  }
+
+  /**
+   * Initial population for a start off the line (on a ramp): the nearest stretch of the line
+   * and, on a connecting viaduct, the viaduct itself.
+   */
+  populateAt(line: LineId, edge: Edge, s: number) {
+    const fr = edge.frame(s, 0, this.f);
+    this.populate(line, this.otherLineSFromPoint(line, new THREE.Vector3(fr.x, 0, fr.z)));
+    for (let k = 0; k < 60; k++) this.fillConnector({ edge, s }, 35);
   }
 
   /** Initial population around the player position on both lines. */
@@ -372,6 +370,8 @@ export class Traffic {
     if (player) add(player);
     for (const o of others) add(o);
     for (const a of this.buckets.values()) a.sort((p, q) => p.s - q.s);
+    this.racers.clear();
+    if (this.racing) for (const o of player ? [player, ...others] : others) this.racers.add(o);
   }
 
   private nextEdge(car: Car, e: Edge): Edge | null {
@@ -405,15 +405,15 @@ export class Traffic {
     return null;
   }
 
-  private follower(car: Car, edge: Edge, s: number, d: number, half: number): { gap: number; v: number } | null {
+  private follower(car: Car, edge: Edge, s: number, d: number, half: number): { gap: number; v: number; racer: boolean } | null {
     const list = this.buckets.get(edge.id);
-    let best: { gap: number; v: number } | null = null;
+    let best: { gap: number; v: number; racer: boolean } | null = null;
     if (list) {
       for (const o of list) {
         if (o === car || o.s >= s) continue;
         if (Math.abs(o.d - d) > half + o.width / 2 + 0.2) continue;
         const gap = s - o.s - (o.len + car.len) / 2;
-        if (!best || gap < best.gap) best = { gap, v: o.v };
+        if (!best || gap < best.gap) best = { gap, v: o.v, racer: this.racers.has(o) };
       }
     }
     // look into predecessors
@@ -424,7 +424,7 @@ export class Traffic {
         for (const o of pl) {
           if (o === car || Math.abs(o.d - d) > half + o.width / 2 + 0.2) continue;
           const gap = s + pe.length - o.s - (o.len + car.len) / 2;
-          if (!best || gap < best.gap) best = { gap, v: o.v };
+          if (!best || gap < best.gap) best = { gap, v: o.v, racer: this.racers.has(o) };
         }
       }
     }
@@ -448,6 +448,7 @@ export class Traffic {
    * @param others further vehicles the traffic must respect (race opponents)
    */
   update(dt: number, player: PlayerProxy | null, focus: THREE.Vector3, others: PlayerProxy[] = []) {
+    this.focus.copy(focus);
     if (!this.enabled) return;
     this.time += dt;
     this.bucketize(player, others);
@@ -541,7 +542,7 @@ export class Traffic {
     this.spawn(dt, player, focus, others);
   }
 
-  private laneLogic(car: Car, _dt: number) {
+  private laneLogic(car: Car, dt: number) {
     const e = car.edge;
     const lanes = e.lanesAt(car.s);
     const lw = e.laneWidth;
@@ -600,6 +601,21 @@ export class Traffic {
         car.lcTimer = 2.5 + car.prepT;
       }
       if (dist < 650) return;
+    }
+    // race: move over to the right for a racer closing in from behind (it passes on the left)
+    if (this.racing && car.prepD === null && Math.abs(car.d - car.dTarget) < 0.3 && (car.yieldT -= dt) <= 0) {
+      car.yieldT = 0.4;
+      const r = this.follower(car, e, car.s, car.dTarget, car.width / 2);
+      const k = curLane + 1;
+      if (r?.racer && k <= Math.ceil(lanes) - 1 && lanes - k >= 0.95 && (r.gap < 30 || (r.gap < 110 && r.gap / Math.max(0.1, r.v - car.v) < 6))) {
+        const dk = laneCenter(k);
+        if (this.safeChange(car, dk, 3.0)) {
+          this.prepareChange(car, dk, 0.2);
+          car.lcTimer = 3 + car.prepT;
+          car.yieldT = 2.5;
+          return;
+        }
+      }
     }
     if (car.lcTimer > 0 || car.prepD !== null || Math.abs(car.d - car.dTarget) > 0.3) return;
     car.lcTimer = 1.5 + this.rnd() * 2.5;
@@ -688,10 +704,22 @@ export class Traffic {
     const foll = this.follower(car, car.edge, car.s, dTarget, car.width / 2);
     if (foll) {
       if (foll.gap < 3) return false;
+      // a racer coming up behind should not have to brake at all for a car pulling out
+      if (foll.racer && foll.gap < 6 + foll.v * 0.5) return false;
       // follower's required deceleration
       const dv = foll.v - car.v;
       const need = dv > 0 ? (dv * dv) / (2 * Math.max(foll.gap - 2, 0.5)) : 0;
-      if (need > bSafe) return false;
+      if (need > (foll.racer ? 0.8 : bSafe)) return false;
+    }
+    // nobody alongside in the strip the car sweeps across (the player straddling the line, a bike filtering on it)
+    const list = this.buckets.get(car.edge.id);
+    if (list) {
+      const lo = Math.min(car.d, dTarget) - car.width / 2;
+      const hi = Math.max(car.d, dTarget) + car.width / 2;
+      for (const o of list) {
+        if (o === car || 'kindIdx' in o || Math.abs(o.s - car.s) > (o.len + car.len) / 2 + 2) continue;
+        if (o.d + o.width / 2 > lo && o.d - o.width / 2 < hi) return false;
+      }
     }
     return true;
   }
@@ -766,6 +794,7 @@ export class Traffic {
       }
     }
     this.feedEntranceAhead(player, focus);
+    this.fillConnector(player);
     if (this.rnd() < RAMP_SPAWN[this.density]) {
       // background flow on the other entrances around
       const near = this.entranceChains.filter((ch) => {
@@ -819,6 +848,29 @@ export class Traffic {
         break;
       }
     }
+  }
+
+  /**
+   * On a long connecting road (东濠涌高架) the line spawner does not reach the player: keep a
+   * (lighter) flow of traffic on it, appearing well ahead or behind, out of sight.
+   */
+  private fillConnector(player: { edge: Edge; s: number }, near = 280) {
+    const e = player.edge;
+    if (e.kind !== 'ramp' || e.length < CONNECTOR_LEN) return;
+    const lanes = Math.max(1, Math.round(e.lanesAt(player.s)));
+    const span = 700;
+    const want = ((2 * span) / 1000) * DENSITY[this.density] * lanes * 0.55;
+    const here = this.cars.filter((c) => c.edge === e && Math.abs(c.s - player.s) < span).length;
+    if (here >= want) return;
+    const dir = this.rnd() < 0.65 ? 1 : -1;
+    const s = player.s + dir * (near + this.rnd() * (span - near));
+    if (s < 80 || s > e.length - 80) return;
+    const lane = Math.floor(this.rnd() * Math.max(1, Math.round(e.lanesAt(s))));
+    const dLane = e.laneCenter(s, lane);
+    if (this.cars.some((c) => c.edge === e && Math.abs(c.s - s) < 30 && Math.abs(c.d - dLane) < 2.5)) return;
+    const lim = e.speedAt(s) / 3.6;
+    const v = this.density === 'rush' ? lim * (0.35 + this.rnd() * 0.4) : lim * (0.85 + this.rnd() * 0.15);
+    this.cars.push(this.makeCar(e, s, lane, v));
   }
 
   /** Places a car `back` metres before the end of an entrance ramp chain (if that spot is free and out of sight). */
@@ -916,58 +968,51 @@ export class Traffic {
     return this.cars.length;
   }
 
-  /** Push instance transforms and light states to the GPU. */
-  render(night: number) {
+  /**
+   * Push instance transforms and light states to the GPU. Cars within LOD_NEAR of the camera
+   * (or of the last update() focus without a camera) get the detailed model, the rest the far
+   * one; with a camera, cars outside the view (and not close by) are skipped.
+   */
+  render(night: number, camera?: THREE.Camera) {
     if (!this.meshes.length) return;
-    const counts = new Array(this.meshes.length).fill(0);
     const m = new THREE.Matrix4();
     const q = new THREE.Quaternion();
+    const pitch = new THREE.Quaternion();
     const up = new THREE.Vector3(0, 1, 0);
+    const side = new THREE.Vector3(0, 0, 1);
     const pos = new THREE.Vector3();
     const one = new THREE.Vector3(1, 1, 1);
-    const headC = new THREE.Color();
+    this.lightsUniforms?.uHead.value.setRGB(1, 1, 0.95).multiplyScalar(night > 0.4 ? 2.6 : 0.7);
     const tailC = new THREE.Color();
+    const sphere = new THREE.Sphere();
+    const eye = this.focus.clone();
+    if (camera) {
+      camera.updateMatrixWorld();
+      eye.setFromMatrixPosition(camera.matrixWorld);
+      this.viewProj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      this.frustum.setFromProjectionMatrix(this.viewProj);
+    }
     for (const car of this.cars) {
-      const k = car.kindIdx;
-      const i = counts[k];
-      if (i >= MAX_PER_KIND) continue;
-      counts[k]++;
-      const ms = this.meshes[k];
+      const d2 = (car.x - eye.x) ** 2 + (car.y - eye.y) ** 2 + (car.z - eye.z) ** 2;
+      if (camera && d2 > CULL_NEAR * CULL_NEAR) {
+        sphere.center.set(car.x, car.y + 1, car.z);
+        sphere.radius = car.len / 2 + 1.5;
+        if (!this.frustum.intersectsSphere(sphere)) continue;
+      }
+      const ms = this.meshes[car.kindIdx][d2 < LOD_NEAR * LOD_NEAR ? 0 : 1];
+      if (ms.count >= MAX_PER_KIND) continue;
       q.setFromAxisAngle(up, -car.heading);
       // slight pitch from road grade
-      const g = car.edge.gradeAt(car.s);
-      const pitch = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.atan(g));
-      q.multiply(pitch);
+      q.multiply(pitch.setFromAxisAngle(side, Math.atan(car.edge.gradeAt(car.s))));
       pos.set(car.x, car.y, car.z);
       m.compose(pos, q, one);
-      ms.body.setMatrixAt(i, m);
-      ms.trim.setMatrixAt(i, m);
-      ms.head.setMatrixAt(i, m);
-      ms.tail.setMatrixAt(i, m);
-      ms.ind.setMatrixAt(i, m);
-      ms.plate.setMatrixAt(i, m);
       const flash = Math.floor((this.time + car.id * 0.37) * 2.6) % 2 === 0 ? 1 : 0;
-      const ia = ms.ind.geometry.getAttribute('aInd') as THREE.InstancedBufferAttribute;
-      ia.setXY(i, car.hazard > 0 || car.signal < 0 ? flash : 0, car.hazard > 0 || car.signal > 0 ? flash : 0);
-      ms.body.setColorAt(i, car.color);
       const braking = car.acc < -1.2 || car.v < 0.5;
-      headC.setRGB(1, 1, 0.95).multiplyScalar(night > 0.4 ? 2.6 : 0.7);
       tailC.setRGB(1, 0.03, 0.02).multiplyScalar(braking ? 2.4 : night > 0.4 ? 1.0 : 0.3);
-      ms.head.setColorAt(i, headC);
-      ms.tail.setColorAt(i, tailC);
-      const pa = ms.plate.geometry.getAttribute('aPlate') as THREE.InstancedBufferAttribute;
-      // atlas rows count from the top of the canvas; texture v grows upwards
-      pa.setXY(i, car.plate % 8, this.plateRows - 1 - Math.floor(car.plate / 8));
+      // plate atlas: rows count from the top of the canvas; texture v grows upwards
+      ms.add(m, car.color, tailC, car.hazard > 0 || car.signal < 0 ? flash : 0, car.hazard > 0 || car.signal > 0 ? flash : 0, car.plate % 8, this.plateRows - 1 - Math.floor(car.plate / 8));
     }
-    this.meshes.forEach((ms, k) => {
-      for (const im of [ms.body, ms.trim, ms.head, ms.tail, ms.ind, ms.plate]) {
-        im.count = counts[k];
-        im.instanceMatrix.needsUpdate = true;
-        if (im.instanceColor) im.instanceColor.needsUpdate = true;
-      }
-      (ms.plate.geometry.getAttribute('aPlate') as THREE.InstancedBufferAttribute).needsUpdate = true;
-      (ms.ind.geometry.getAttribute('aInd') as THREE.InstancedBufferAttribute).needsUpdate = true;
-    });
+    for (const lods of this.meshes) for (const ms of lods) ms.commit();
   }
 }
 

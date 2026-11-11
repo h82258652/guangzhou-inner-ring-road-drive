@@ -5,6 +5,9 @@
  */
 import type { CameraFile, EdgeFile, EntranceFile, ExitFile, LineId, NetworkFile, NodeFile, Rle, SignFile } from '../shared/types';
 
+/** HUD section of a connecting viaduct that leads back onto the ring ("东濠涌高架（北行）"). */
+export const isConnectorSection = (name: string) => name.startsWith('东濠涌高架');
+
 function expand<T extends number>(rle: Rle<T>, n: number, Arr: Int32ArrayConstructor | Uint8ArrayConstructor | Uint16ArrayConstructor) {
   const out = new Arr(n);
   for (let k = 0; k < rle.length; k++) {

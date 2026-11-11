@@ -1,6 +1,6 @@
 /** Speed limits, section names, exits/entrances, signs and speed cameras. */
 import type { Edge, Network } from './network';
-import { RING_NAMES } from './network';
+import { connectorName, isSurfaceLink, RING_NAMES } from './network';
 import { loadCache, geomToXZ, type OsmWay } from './osm';
 import { type V2, nearestOnPolyline } from '../../src/shared/polyline';
 import type { CameraFile, EntranceFile, ExitFile, LineId, SignFile } from '../../src/shared/types';
@@ -178,12 +178,16 @@ export function computeSectionNames(net: Network, roads: GroundRoad[]) {
       s.e.names[s.i] = filtered[k] || '内环路';
     });
   }
-  // ramps: keep OSM ramp name, otherwise generic
+  // ramps: keep OSM ramp name, otherwise generic; connectors with their direction of travel
   for (const e of net.edges) {
     if (e.kind !== 'ramp') continue;
+    const a = e.pts[0];
+    const b = e.pts[e.pts.length - 1];
+    const dir = b[1] < a[1] ? '北行' : '南行';
     for (let i = 0; i < e.pts.length; i++) {
       const nm = e.names[i];
-      e.names[i] = nm && !RING_NAMES.has(nm) ? nm : '匝道';
+      const conn = connectorName(nm);
+      e.names[i] = conn ? `${conn}（${dir}）` : nm && !RING_NAMES.has(nm) ? nm : '匝道';
     }
   }
 }
@@ -266,6 +270,8 @@ export function detectExitsEntrances(net: Network, roads: GroundRoad[]) {
         const e = queue.shift()!;
         if (seen.has(e.id)) continue;
         seen.add(e.id);
+        // a connector (or the street leading to one) is a destination of its own
+        for (const d of e.chain) if (connectorName(d.way.name) || (isSurfaceLink(d.way.id) && d.way.name)) names.push(connectorName(d.way.name) ?? d.way.name!);
         const node = net.nodes.get(e.toNode)!;
         const outs = node.out.map((id) => net.edges[id]);
         const mains = outs.filter((o) => o.kind === 'main');
@@ -294,10 +300,20 @@ export function detectExitsEntrances(net: Network, roads: GroundRoad[]) {
       const seen = new Set<number>();
       let start = att.branch.fromNode;
       let name = '';
+      let via = '';
       while (queue.length) {
         const e = queue.shift()!;
         if (seen.has(e.id)) continue;
         seen.add(e.id);
+        // fed by a connector (or by the street a link from one joins): named after the nearest of them upstream
+        for (let k = e.chain.length - 1; k >= 0 && !via; k--) {
+          const w = e.chain[k].way;
+          if (isSurfaceLink(w.id)) {
+            const streets = (byNode.get(w.nodes[w.nodes.length - 1]) ?? []).filter((r) => r.name && !connectorName(r.name));
+            streets.sort((a, b) => (MAJOR.has(b.highway) ? 1 : 0) - (MAJOR.has(a.highway) ? 1 : 0));
+            via = streets.length ? destName(streets[0].name) : (w.name ?? '');
+          } else via = connectorName(w.name) ?? '';
+        }
         const node = net.nodes.get(e.fromNode)!;
         const ins = node.in.map((id) => net.edges[id]);
         if (ins.some((o) => o.kind === 'main')) {
@@ -318,7 +334,7 @@ export function detectExitsEntrances(net: Network, roads: GroundRoad[]) {
         side: att.side > 0 ? 'right' : 'left',
         edge: att.branch.id,
         startNode: start,
-        name: name || '入口',
+        name: via || name || '入口',
       });
     }
   }

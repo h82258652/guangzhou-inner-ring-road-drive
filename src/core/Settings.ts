@@ -3,7 +3,8 @@ export type Quality = 'low' | 'medium' | 'high';
 export type TimeOfDay = 'dawn' | 'day' | 'dusk' | 'night';
 export type WeatherSetting = 'clear' | 'cloudy' | 'rain';
 export type Mode = 'free' | 'trip' | 'lap' | 'race';
-export type CarChoice = 'sedan' | 'taxi' | 'suv';
+/** 'ebike': a modified electric bike ("电鸡") */
+export type CarChoice = 'sedan' | 'taxi' | 'suv' | 'ebike';
 
 export interface GameOptions {
   line: 'A' | 'B';

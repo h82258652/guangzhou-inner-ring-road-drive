@@ -52,28 +52,46 @@ export function chequeredLine(net: RoadNetwork, line: LineId, ls: number): THREE
   return m;
 }
 
-/** Floating name tag (a sprite) to put above a rival's car. */
-export function nameTag(name: string, color: number): THREE.Sprite {
+/** Floating name tag (a sprite) to put above a rival's car, with what the driver is good at. */
+export function nameTag(name: string, color: number, tag?: string): THREE.Sprite {
   const c = document.createElement('canvas');
-  c.width = 256;
+  c.width = 320;
   c.height = 64;
   const g = c.getContext('2d')!;
+  const font = '"Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif';
+  g.font = `bold 28px ${font}`;
+  const nameW = Math.min(180, g.measureText(name).width);
+  g.font = `bold 20px ${font}`;
+  const tagW = tag ? g.measureText(tag).width + 16 : 0;
+  // centred pill: dot, name, tag chip
+  const w = 54 + nameW + (tag ? 10 + tagW : 0) + 16;
+  const x0 = (c.width - w) / 2;
   g.fillStyle = 'rgba(10,14,18,0.72)';
   g.beginPath();
-  g.roundRect(4, 8, 248, 48, 14);
+  g.roundRect(x0, 8, w, 48, 14);
   g.fill();
   g.fillStyle = `#${color.toString(16).padStart(6, '0')}`;
   g.beginPath();
-  g.arc(32, 32, 11, 0, Math.PI * 2);
+  g.arc(x0 + 28, 32, 11, 0, Math.PI * 2);
   g.fill();
   g.fillStyle = '#fff';
-  g.font = 'bold 28px "Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif';
+  g.font = `bold 28px ${font}`;
   g.textBaseline = 'middle';
-  g.fillText(name, 54, 33, 190);
+  g.fillText(name, x0 + 50, 33, 180);
+  if (tag) {
+    const tx = x0 + 50 + nameW + 10;
+    g.fillStyle = 'rgba(255,255,255,0.18)';
+    g.beginPath();
+    g.roundRect(tx, 18, tagW, 28, 7);
+    g.fill();
+    g.fillStyle = '#ffd34d';
+    g.font = `bold 20px ${font}`;
+    g.fillText(tag, tx + 8, 33);
+  }
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthWrite: false }));
-  sprite.scale.set(3.6, 0.9, 1);
+  sprite.scale.set(4.5, 0.9, 1);
   sprite.position.set(0, 2.6, 0);
   sprite.name = 'name-tag';
   return sprite;

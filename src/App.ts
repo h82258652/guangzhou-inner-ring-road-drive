@@ -6,9 +6,9 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { fetchJson } from './core/Loader';
 import { Input } from './core/Input';
-import { CameraRig, CAMERA_NAMES } from './core/CameraRig';
+import { CameraRig, cameraName } from './core/CameraRig';
 import { loadSettings, QUALITY, saveSettings, TIME_HOURS, type GameOptions, type Settings } from './core/Settings';
-import { type Edge, RoadNetwork, newFrame } from './road/Network';
+import { type Edge, isConnectorSection, RoadNetwork, newFrame } from './road/Network';
 import { buildRoads, type RoadVisuals } from './road/RoadBuilder';
 import { DeckIndex } from './road/Clearance';
 import { Environment } from './world/Environment';
@@ -17,23 +17,34 @@ import { buildCity, ensureTrees, type CityVisuals } from './world/City';
 import { buildLandmarks, type LandmarkVisuals } from './world/Landmarks';
 import { Signs } from './world/Signs';
 import { Player } from './vehicle/Player';
-import { type Controls, raceTune, SEDAN, SUV } from './vehicle/Dynamics';
+import { type Controls, EBIKE, raceTune, SEDAN, SUV } from './vehicle/Dynamics';
 import { resolveContacts } from './vehicle/Contacts';
-import { TAXI_COLOR } from './vehicle/CarModel';
+import { TAXI_COLOR, type VehicleKind } from './vehicle/CarModel';
+import { BikeFall, FALL_IMPACT } from './vehicle/BikeFall';
+import { type BonusVehicle, NITRO, Nitro, NitroBonus } from './vehicle/Nitro';
+import { NitroFlames } from './vehicle/NitroFlame';
 import { fmtRaceTime, Race } from './race/Race';
 import { chequeredLine, nameTag } from './race/RaceVisuals';
-import { Traffic, type PlayerProxy } from './traffic/Traffic';
+import { type Car, Traffic, type PlayerProxy } from './traffic/Traffic';
 import { Hud, type RaceHudState } from './ui/Hud';
 import { Minimap } from './ui/Minimap';
-import { Menu } from './ui/Menu';
+import { connectorStart, Menu } from './ui/Menu';
 import { Session } from './game/Session';
 import { AudioEngine } from './audio/AudioEngine';
 import { TouchControls } from './ui/Touch';
 import type { CityFile, LineId, NetworkFile } from './shared/types';
-import { clamp } from './shared/math';
+import { clamp, smoothstep } from './shared/math';
 
 const FIXED_DT = 1 / 120;
 const JOINT_SPACING = 96;
+/**
+ * Bloom (high quality only). The scene is lit in linear HDR (sun ≈ 3), so a low threshold makes
+ * sunlit asphalt and the sky glow; keep it above 1 so only real light sources bloom.
+ */
+const BLOOM = { strengthDay: 0.06, strengthNight: 0.3, radius: 0.3, thresholdDay: 1.5, thresholdNight: 1.2 };
+/** the player's e-bike, and the bikes of e-bike race rivals (whose riders wear their colours) */
+const EBIKE_COLOR = 0x2f7fd8;
+const BIKE_PAINTS = [0xf2f2f2, 0x2f7fd8, 0x1d1f22, 0xd94b4b, 0x3aa776];
 
 type State = 'loading' | 'menu' | 'driving' | 'paused' | 'ended';
 
@@ -74,9 +85,21 @@ export class App {
   private f = newFrame();
   private lastOptions: GameOptions | null = null;
   private carHitCooldown = 0;
+  /** section name of the connecting viaduct the player is on (toast when entering one) */
+  private lastViaduct: string | null = null;
+  /** the player's nitro tank, the bonus watcher and the flames */
+  readonly nitro = new Nitro();
+  private nitroBonus = new NitroBonus();
+  private flames: NitroFlames | null = null;
+  private draftShown = false;
   race: Race | null = null;
   private raceObjects: THREE.Object3D[] = [];
   private raceEnding = false;
+  /** nitro flames of the race rivals */
+  private rivalFlames = new Map<Player, NitroFlames>();
+  private rivalNitroToast = 0;
+  /** the player's e-bike going down after a hard knock */
+  private bikeFall = new BikeFall();
   /** controls while waiting on the grid */
   private readonly gridHold: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: true };
 
@@ -209,7 +232,7 @@ export class App {
     if (q.bloom && !this.composer) {
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.5, 0.45, 0.9);
+      this.bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), BLOOM.strengthDay, BLOOM.radius, BLOOM.thresholdDay);
       this.composer.addPass(this.bloom);
       this.composer.addPass(new OutputPass());
       this.resize();
@@ -240,14 +263,32 @@ export class App {
     this.menu.showMain();
   }
 
+  /**
+   * Start of the drive from an entrance: the top of its ramp chain. An entrance fed by a
+   * connecting viaduct (the whole 东濠涌高架 is part of its ramp) starts at the foot of its own ramp.
+   */
+  private entranceStart(i: number): { edge: Edge; s: number } | null {
+    const en = this.net.entrances[i];
+    if (!en) return null;
+    let e = this.net.edges[en.edge];
+    for (let k = 0; k < 6 && e.pred.length === 1 && e.pred[0].kind === 'ramp'; k++) e = e.pred[0];
+    if (e.length > 1500) return { edge: e, s: Math.max(6, e.length - 380) };
+    return { edge: e, s: Math.min(6, e.length * 0.2) };
+  }
+
   private resolveStart(o: GameOptions): { edge: Edge; s: number; d: number; v: number } {
     if (o.start.startsWith('ramp:')) {
-      const en = this.net.entrances[Number(o.start.slice(5))];
-      if (en) {
-        let e = this.net.edges[en.edge];
-        for (let k = 0; k < 6 && e.pred.length === 1 && e.pred[0].kind === 'ramp'; k++) e = e.pred[0];
-        const s = Math.min(6, e.length * 0.2);
-        return { edge: e, s, d: e.laneCenter(s, 0), v: 8 };
+      const at = this.entranceStart(Number(o.start.slice(5)));
+      if (at) return { edge: at.edge, s: at.s, d: at.edge.laneCenter(at.s, 0), v: 8 };
+    }
+    if (o.start.startsWith('conn:')) {
+      const x = this.net.exits.find((xx) => xx.code === o.start.slice(5));
+      const at = x ? connectorStart(this.net, x) : null;
+      if (at) {
+        // clear of the taper where the viaduct leaves the ring
+        const s = Math.min(at.edge.length - 20, at.s + (at.s < 50 ? 170 : 30));
+        const lanes = Math.max(1, Math.round(at.edge.lanesAt(s)));
+        return { edge: at.edge, s, d: at.edge.laneCenter(s, lanes - 1), v: 9 };
       }
     }
     const s = o.start.startsWith('main:') ? Number(o.start.slice(5)) : 40;
@@ -268,45 +309,70 @@ export class App {
     if (this.player) this.scene.remove(this.player.group);
     this.clearRace();
     const racing = o.mode === 'race';
+    const bike = o.car === 'ebike';
     const start = this.resolveStart(o);
-    const paint = o.car === 'taxi' ? TAXI_COLOR : o.car === 'suv' ? 0x2a2d31 : 0xc8ccd2;
-    const spec = o.car === 'suv' ? SUV : SEDAN;
+    const paint = o.car === 'taxi' ? TAXI_COLOR : o.car === 'suv' ? 0x2a2d31 : bike ? EBIKE_COLOR : 0xc8ccd2;
+    const spec = bike ? EBIKE : o.car === 'suv' ? SUV : SEDAN;
     const grip = o.weather === 'rain' ? 0.72 : 1;
     this.player = new Player(this.net, racing ? raceTune(spec) : spec, o.car, paint, start.edge, start.s);
     this.player.placeAt(start.edge, start.s, start.d, start.v);
     this.player.dyn.gripScale = grip;
     this.player.lightsOn = this.env.night > 0.4 || o.weather === 'rain';
     this.scene.add(this.player.group);
+    this.nitro.reset(racing ? 0.5 : 0.6);
+    this.nitroBonus.reset();
+    this.draftShown = false;
+    this.flames = this.nitroFlames(this.player, o.car);
+    this.audio.electric = bike;
+    this.bikeFall.reset();
     this.session = new Session(this.net, o, this.signs.cameras);
     this.traffic.density = o.traffic;
+    this.traffic.racing = racing;
     const ls = this.net.lineS(start.edge, start.s);
-    this.traffic.populate(o.line, ls ?? 0);
+    if (ls != null) this.traffic.populate(o.line, ls);
+    else this.traffic.populateAt(o.line, start.edge, start.s);
     if (racing) this.setupRace(o, ls ?? 0, grip);
     this.signs.vmsText = (line) => this.vmsMessage(line, o);
     this.signs.refreshVms();
     this.rig.mode = 'chase';
+    this.rig.views = { ...this.player.cams, bike };
     this.rig.reset();
     this.hud.show(true);
     this.touch.show(this.input.usingTouch);
     this.state = 'driving';
-    if (racing) this.hud.toast(`竞速模式 · ${(this.race!.distance / 1000).toFixed(1)} km · 无视交通法规`, 'warn', 3000);
+    if (racing) this.hud.toast(`${bike ? '电鸡大赛' : '竞速模式'} · ${(this.race!.distance / 1000).toFixed(1)} km · 无视交通法规`, 'warn', 3000);
     else this.hud.toast(`内环路 ${o.line}线 · ${o.line === 'A' ? '逆时针' : '顺时针'} · 限速 60`, 'info', 3000);
+    if (bike) setTimeout(() => this.player && this.state === 'driving' && this.hud.toast('现实中电动车禁止驶入内环路等城市快速路，请勿模仿！', 'warn', 4500), 3200);
+  }
+
+  /** Nitro flames at the tailpipes of a car, or sparks round the hub motor of an e-bike. */
+  private nitroFlames(car: Player, kind: VehicleKind) {
+    const flames = new NitroFlames(car.exhausts, kind === 'ebike' ? 'electric' : 'fire');
+    car.body.add(flames.group);
+    return flames;
   }
 
   /** Starting grid with the AI rivals, start / finish lines, a clear road ahead of the grid. */
   private setupRace(o: GameOptions, startS: number, grip: number) {
     const lights = this.player!.lightsOn;
-    this.race = new Race(this.net, { line: o.line, startS, length: o.raceLength, rivals: o.raceRivals, level: o.raceLevel, gripScale: grip }, this.player!, (kind, color, edge, s, name) => {
-      const spec = raceTune(kind === 'suv' || kind === 'mpv' ? SUV : SEDAN);
-      const car = new Player(this.net, spec, kind, color, edge, s, { headlight: false, interior: false });
+    const bikes = o.car === 'ebike';
+    this.race = new Race(this.net, { line: o.line, startS, length: o.raceLength, rivals: o.raceRivals, level: o.raceLevel, gripScale: grip, bikes }, this.player!, (kind, color, edge, s, name, tune, arch) => {
+      const spec = raceTune(kind === 'ebike' ? EBIKE : kind === 'suv' || kind === 'mpv' ? SUV : SEDAN, tune);
+      // e-bike riders wear their colour; the bikes are the usual white, blue or black
+      const paint = kind === 'ebike' ? BIKE_PAINTS[this.rivalFlames.size % BIKE_PAINTS.length] : color;
+      const car = new Player(this.net, spec, kind, paint, edge, s, { headlight: false, interior: false, riderColor: color });
       car.dyn.gripScale = grip;
       car.lightsOn = lights;
-      car.group.add(nameTag(name, color));
+      const tag = nameTag(name, color, arch.tag);
+      if (kind === 'ebike') tag.position.y = 2.35;
+      car.group.add(tag);
+      this.rivalFlames.set(car, this.nitroFlames(car, kind));
       this.scene.add(car.group);
       this.raceObjects.push(car.group);
       return car;
     });
-    this.traffic.clearLine(o.line, startS - 160, startS + 260);
+    // a clear road for the start (the field spreads out before it meets the traffic)
+    this.traffic.clearLine(o.line, startS - 200, startS + 700);
     const marks = [chequeredLine(this.net, o.line, startS)];
     if (Math.abs(this.race.distance - this.race.L) > 1) marks.push(chequeredLine(this.net, o.line, this.race.finishS));
     for (const m of marks) {
@@ -316,6 +382,12 @@ export class App {
   }
 
   private clearRace() {
+    // the flames are built from shared geometry and materials: take them off before disposing the cars
+    for (const fl of this.rivalFlames.values()) {
+      fl.group.removeFromParent();
+      fl.dispose();
+    }
+    this.rivalFlames.clear();
     for (const o of this.raceObjects) {
       this.scene.remove(o);
       o.traverse((c) => {
@@ -399,9 +471,9 @@ export class App {
     let bd = Infinity;
     this.net.entrances.forEach((en, i) => {
       if (en.line !== line) return;
-      let e = this.net.edges[en.edge];
-      for (let k = 0; k < 6 && e.pred.length === 1 && e.pred[0].kind === 'ramp'; k++) e = e.pred[0];
-      const d = (e.x[0] - p.x) ** 2 + (e.z[0] - p.z) ** 2;
+      const at = this.entranceStart(i)!;
+      const j = at.edge.idx(at.s);
+      const d = (at.edge.x[j] - p.x) ** 2 + (at.edge.z[j] - p.z) ** 2;
       if (d < bd) {
         bd = d;
         best = i;
@@ -514,7 +586,11 @@ export class App {
       this.cullTimer = 0.3;
       this.cull();
     }
-    if (this.bloom) this.bloom.strength = 0.15 + this.env.night * 0.55;
+    if (this.bloom) {
+      const n = this.env.night;
+      this.bloom.strength = BLOOM.strengthDay + n * (BLOOM.strengthNight - BLOOM.strengthDay);
+      this.bloom.threshold = BLOOM.thresholdDay + n * (BLOOM.thresholdNight - BLOOM.thresholdDay);
+    }
     if (this.composer) this.composer.render(dt);
     else this.renderer.render(this.scene, this.camera);
   }
@@ -531,7 +607,7 @@ export class App {
     this.camera.position.set(f.x + f.nx * (14 + Math.sin(t * 0.1) * 6), y + 9 + Math.sin(t * 0.07) * 4, f.z + f.nz * (14 + Math.sin(t * 0.1) * 6));
     this.camera.lookAt(fa.x, ahead.edge.yAt(ahead.s) + 2, fa.z);
     this.traffic.update(dt, null, this.camera.position);
-    this.traffic.render(this.env.night);
+    this.traffic.render(this.env.night, this.camera);
   }
 
   private drive(dt: number) {
@@ -544,7 +620,7 @@ export class App {
     }
     if (input.consume('camera')) {
       this.rig.next();
-      this.hud.toast(CAMERA_NAMES[this.rig.mode], 'info', 1200);
+      this.hud.toast(cameraName(this.rig.mode, this.rig.views.bike), 'info', 1200);
     }
     if (input.consume('lights')) player.lightsOn = !player.lightsOn;
     if (input.consume('map')) this.minimap.toggle();
@@ -559,8 +635,13 @@ export class App {
 
     if (this.autopilot) this.autopilotControls();
     const race = this.race;
-    // on the grid the cars are held until the start
-    const controls = race && race.state === 'countdown' ? this.gridHold : input.controls;
+    // on the grid the cars are held until the start; a bike on its side slides to a stop
+    const onGrid = !!race && race.state === 'countdown';
+    const fallen = this.bikeFall.down;
+    const controls = onGrid ? this.gridHold : fallen ? this.bikeFall.controls : input.controls;
+    const wasLit = this.nitro.active;
+    input.controls.boost = this.nitro.update(dt, input.nitro && !onGrid && !fallen && player.dyn.gear > 0);
+    if (this.nitro.active && !wasLit) this.audio.nitroIgnite();
     race?.plan(dt, this.traffic.cars);
     // physics
     this.acc += dt;
@@ -579,7 +660,21 @@ export class App {
     const rivals = race ? race.rivals.map((r) => r.car) : [];
     this.traffic.update(dt, proxyOf(player), player.group.position, rivals.map(proxyOf));
     let carImpact = 0;
-    for (const c of resolveContacts([player, ...rivals], this.traffic.cars)) if (c.a === player || c.b === player) carImpact = Math.max(carImpact, c.impact);
+    let knockSide = 0;
+    const touched = new Set<object>();
+    for (const c of resolveContacts([player, ...rivals], this.traffic.cars)) {
+      // a hard knock throws an e-bike rival over
+      if (race && c.impact > FALL_IMPACT) {
+        if (c.a !== player) race.knock(c.a, c.impact, fallSide(c.a, c.b));
+        if (c.b !== player && c.b instanceof Player) race.knock(c.b, c.impact, fallSide(c.b, c.a));
+      }
+      if (c.a !== player && c.b !== player) continue;
+      if (c.impact > carImpact) knockSide = fallSide(player, c.a === player ? c.b : c.a);
+      carImpact = Math.max(carImpact, c.impact);
+      touched.add(c.a === player ? c.b : c.a);
+    }
+    this.nitroEvents(dt, player, rivals, touched);
+    if (player.dyn.spec.electric) this.bikeEvents(dt, player, impact, carImpact, knockSide);
     this.carHitCooldown -= dt;
     if (carImpact > 1.2 && this.carHitCooldown <= 0) {
       this.carHitCooldown = 2;
@@ -603,13 +698,24 @@ export class App {
     } else this.lastJoint = { edge: e.id, k: -9 };
 
     player.signal = session.signal;
-    player.interior.visible = this.rig.mode === 'cockpit';
+    // first person: the cockpit of a car; on the e-bike the rider's own body is out of sight (the arms stay on the bars)
+    const firstPerson = this.rig.mode === 'cockpit';
+    player.interior.visible = firstPerson;
+    if (player.riderTorso) player.riderTorso.visible = !firstPerson;
     player.updateInterior();
+    player.lean = this.bikeFall.roll();
     player.syncVisual(dt);
     player.group.updateMatrixWorld(true);
-    for (const r of rivals) r.syncVisual(dt);
+    for (const en of race?.rivals ?? []) {
+      const r = en.car;
+      r.lean = en.fall?.roll() ?? 0;
+      r.syncVisual(dt);
+      this.rivalFlames.get(r)?.update(dt, r.dyn.boostOut);
+    }
+    this.flames?.update(dt, player.dyn.boostOut);
+    this.rig.boost = player.dyn.boostOut;
     this.rig.update(dt, player.group, player.body, player.dyn.vx, input.lookBack);
-    this.traffic.render(this.env.night);
+    this.traffic.render(this.env.night, this.camera);
 
     // rules & session
     const events = session.update(dt, {
@@ -635,6 +741,10 @@ export class App {
     }
     if (race) this.raceEvents(dt, race);
     // HUD
+    const section = this.net.nameAt(t.edge, t.s);
+    const viaduct = isConnectorSection(section) ? section : null;
+    if (viaduct && viaduct !== this.lastViaduct && !race) this.hud.toast(`${viaduct} · 双层高架 · 限速 40 km/h`, 'info', 3000);
+    this.lastViaduct = viaduct;
     const nx = race ? null : session.nextExit(t.edge, t.s);
     this.hud.update(
       {
@@ -644,7 +754,7 @@ export class App {
         limit: race ? null : t.edge.speedAt(t.s),
         line: t.edge.kind === 'main' ? t.edge.line : null,
         onRamp: t.edge.kind === 'ramp',
-        section: this.net.nameAt(t.edge, t.s),
+        section,
         nextExit: nx ? { code: nx.x.code, name: nx.x.names[0], dist: nx.dist, side: nx.x.side } : null,
         guidance: race ? null : session.guidance(t.edge, t.s, t.d),
         stats: session.stats(),
@@ -652,8 +762,10 @@ export class App {
         hazard: player.hazard,
         fps: this.fpsAvg,
         lightsOn: player.lightsOn,
-        camName: CAMERA_NAMES[this.rig.mode],
+        camName: cameraName(this.rig.mode, this.rig.views.bike),
         race: race ? this.raceHud(race) : null,
+        nitro: { level: this.nitro.level, active: this.nitro.active, ready: this.nitro.level >= NITRO.minStart },
+        electric: !!player.dyn.spec.electric,
       },
       dt,
     );
@@ -669,13 +781,70 @@ export class App {
       horn: input.horn,
       rain: this.env.weather === 'rain',
       signal: session.signal !== 0 || player.hazard,
+      boost: player.dyn.boostOut,
     });
+  }
+
+  /** The player's e-bike: thrown over by a hard knock, picked up again after a moment. */
+  private bikeEvents(dt: number, player: Player, wall: number, car: number, side: number) {
+    const fall = this.bikeFall;
+    if (!fall.down && Math.max(wall, car) > FALL_IMPACT && this.race?.state !== 'countdown') {
+      fall.trigger(car >= wall ? side : -player.lastCollision.side || 1);
+      this.hud.toast('摔车了！', 'bad', 1600);
+      this.rig.shake = 0.6;
+    }
+    if (fall.update(dt)) {
+      // back on its wheels, in the lane it went down in
+      const t = player.tracker;
+      const e = t.edge;
+      const lanes = Math.max(1, Math.round(e.lanesAt(t.s)));
+      const k = clamp(e.laneIndex(t.s, t.d), 0, lanes - 1);
+      player.placeAt(e, t.s, e.laneCenter(t.s, k), 0);
+      this.rig.reset();
+      this.hud.toast('扶起电鸡，继续出发', 'info', 1400);
+    }
+  }
+
+  /**
+   * Nitro earned by daring driving: passing cars (more for race rivals), near misses and
+   * slipstreaming (which also cuts the drag).
+   */
+  private nitroEvents(dt: number, player: Player, rivals: Player[], touched: Set<object>) {
+    const px = player.dyn.x;
+    const pz = player.dyn.z;
+    const near: BonusVehicle[] = [];
+    for (const c of this.traffic.cars) {
+      const dx = c.x - px;
+      const dz = c.z - pz;
+      if (dx * dx + dz * dz < 3600) near.push({ key: c, x: c.x, y: c.y, z: c.z, v: c.v, heading: c.heading, len: c.len, width: c.width });
+    }
+    for (const r of rivals) near.push({ key: r, x: r.dyn.x, y: r.tracker.y, z: r.dyn.z, v: r.dyn.vx, heading: r.dyn.psi, len: r.halfLength * 2, width: r.halfWidth * 2, rival: true });
+    const me = { x: px, y: player.tracker.y, z: pz, psi: player.dyn.psi, v: player.dyn.vx, halfLength: player.halfLength, halfWidth: player.halfWidth };
+    for (const b of this.nitroBonus.update(dt, me, near, touched)) {
+      this.nitro.add(b.amount);
+      if (b.kind === 'overtake') this.hud.nitroPop(`+N₂ 超车`);
+      else if (b.kind === 'nearMiss') {
+        this.hud.nitroPop('+N₂ 擦身而过');
+        this.audio.blip();
+      }
+    }
+    const draft = this.nitroBonus.draftT;
+    if (draft > 0.6 && !this.draftShown) this.hud.nitroPop('+N₂ 尾流');
+    this.draftShown = draft > 0.6 || (this.draftShown && draft > 0);
+    // a slipstream cuts the drag by up to a third
+    player.dyn.dragScale = 1 - 0.33 * smoothstep(0.3, 1.2, draft);
   }
 
   /** Race clock, standings and messages; the result screen once the player has crossed the line. */
   private raceEvents(dt: number, race: Race) {
+    this.rivalNitroToast -= dt;
     for (const ev of race.update(dt)) {
-      if (ev.type === 'go') {
+      if (ev.type === 'nitro') {
+        if (this.rivalNitroToast <= 0 && ev.name) {
+          this.rivalNitroToast = 8;
+          this.hud.toast(`${ev.name} 开启了氮气！`, 'warn', 1300);
+        }
+      } else if (ev.type === 'go') {
         this.audio.chime();
         this.hud.toast('出发！', 'info', 1200);
       } else if (ev.type === 'overtake' && ev.name) this.hud.toast(`超越 ${ev.name} · 第 ${ev.rank} 名`, 'info', 1500);
@@ -703,7 +872,7 @@ export class App {
       clock: me.finish ?? race.clock,
       remaining: race.remaining,
       distance: race.distance,
-      board: race.standings().map((en) => ({ name: en.name, gap: en.progress - me.progress, me: en === me, color: en.color, finished: en.finish !== null })),
+      board: race.standings().map((en) => ({ name: en.name, tag: en.arch?.tag, gap: en.progress - me.progress, me: en === me, color: en.color, finished: en.finish !== null })),
       warning,
     };
   }
@@ -749,6 +918,7 @@ export class App {
 
   private resetToLane() {
     const p = this.player!;
+    this.bikeFall.reset();
     const t = p.tracker;
     const e = t.edge;
     const race = this.race;
@@ -786,6 +956,14 @@ export class App {
 
 function frame() {
   return new Promise((r) => requestAnimationFrame(() => r(null)));
+}
+
+/** Side an e-bike falls to when another vehicle knocks it: away from that vehicle (1 right, -1 left). */
+function fallSide(bike: Player, other: Player | Car): number {
+  const ox = other instanceof Player ? other.dyn.x : other.x;
+  const oz = other instanceof Player ? other.dyn.z : other.z;
+  const psi = bike.dyn.psi;
+  return -(ox - bike.dyn.x) * Math.sin(psi) + (oz - bike.dyn.z) * Math.cos(psi) > 0 ? -1 : 1;
 }
 
 /** How the traffic sees a car driven by the full dynamics. */

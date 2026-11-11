@@ -11,7 +11,9 @@ export class Input {
   readonly controls: Controls = { throttle: 0, brake: 0, steer: 0, handbrake: false };
   horn = false;
   lookBack = false;
-  touch = { throttle: 0, brake: 0, steer: 0 };
+  /** nitro button held (the nitro system decides whether it lights) */
+  nitro = false;
+  touch = { throttle: 0, brake: 0, steer: 0, nitro: false };
   usingTouch = false;
   sensitivity = 1;
   private gpPrev: boolean[] = [];
@@ -70,6 +72,7 @@ export class Input {
     const handbrake = k.has('Space');
     this.horn = k.has('KeyB');
     this.lookBack = k.has('KeyV');
+    this.nitro = k.has('ShiftLeft') || k.has('ShiftRight') || k.has('KeyN');
 
     // gamepad (standard mapping)
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
@@ -92,14 +95,16 @@ export class Input {
       edge(15, 'signalRight');
       edge(13, 'hazard');
       if (btn(2)) this.horn = true;
+      // nitro: A or RB
+      if (btn(0) || btn(5)) this.nitro = true;
       this.gpPrev = gp.buttons.map((b) => b.pressed);
-      if (btn(0)) brake = Math.max(brake, 0);
       break;
     }
     if (this.usingTouch) {
       throttle = Math.max(throttle, this.touch.throttle);
       brake = Math.max(brake, this.touch.brake);
       if (Math.abs(this.touch.steer) > 0.02) steer = this.touch.steer;
+      if (this.touch.nitro) this.nitro = true;
     }
     this.controls.throttle = throttle;
     this.controls.brake = brake;

@@ -28,7 +28,17 @@ export interface VehicleSpec {
   brakeForce: number;
   halfWidth: number;
   halfLength: number;
+  /** extra thrust at full nitro (N) */
+  nitroForce?: number;
+  /**
+   * Electric single-speed drive instead of engine + gearbox: maximum force at the wheel (N),
+   * power (W) and the controller's speed cap (m/s; nitro lifts it by NITRO_EBIKE_CAP).
+   */
+  electric?: { force: number; power: number; vmax: number };
 }
+
+/** how far nitro lifts the speed cap of an electric drive ("overclocking" the controller) */
+export const NITRO_EBIKE_CAP = 0.25;
 
 export const SEDAN: VehicleSpec = {
   mass: 1450,
@@ -50,6 +60,7 @@ export const SEDAN: VehicleSpec = {
   brakeForce: 15500,
   halfWidth: 0.92,
   halfLength: 2.35,
+  nitroForce: 3600,
 };
 
 export const SUV: VehicleSpec = {
@@ -64,11 +75,63 @@ export const SUV: VehicleSpec = {
   dragCoef: 0.5,
   halfWidth: 0.96,
   halfLength: 2.4,
+  nitroForce: 4300,
 };
 
-/** Race-mode tune: more power and grip, stronger brakes. */
-export function raceTune(spec: VehicleSpec): VehicleSpec {
-  return { ...spec, peakTorque: spec.peakTorque * 1.5, mu: spec.mu * 1.05, brakeForce: spec.brakeForce * 1.1, dragCoef: spec.dragCoef * 0.95 };
+/**
+ * A modified e-bike ("电鸡") with its rider: ~130 kg, a strong hub motor with the speed limiter
+ * set to ~55 km/h, small wheels, quick steering. Light, so every knock throws it about.
+ */
+export const EBIKE: VehicleSpec = {
+  mass: 130,
+  inertia: 32,
+  a: 0.62,
+  b: 0.66,
+  cf: 7600,
+  cr: 8200,
+  mu: 0.95,
+  maxSteer: 0.72,
+  wheelRadius: 0.24,
+  gears: [1],
+  finalDrive: 1,
+  idleRpm: 0,
+  redline: 6000,
+  peakTorque: 0,
+  dragCoef: 0.36,
+  rollCoef: 1.2,
+  brakeForce: 1050,
+  halfWidth: 0.36,
+  halfLength: 0.92,
+  nitroForce: 170,
+  electric: { force: 520, power: 3300, vmax: 55 / 3.6 },
+};
+
+/** Tuning factors applied on top of a vehicle (race tune, rival archetypes). */
+export interface TuneMods {
+  /** engine torque / motor force and power */
+  power?: number;
+  /** tyre grip */
+  grip?: number;
+  brake?: number;
+  /** aerodynamic drag (lower = higher top speed) */
+  drag?: number;
+  /** speed cap of an electric drive */
+  vmax?: number;
+}
+
+/** Race-mode tune: more power and grip, stronger brakes (optionally with extra factors per driver). */
+export function raceTune(spec: VehicleSpec, mods: TuneMods = {}): VehicleSpec {
+  const power = mods.power ?? 1;
+  const out: VehicleSpec = {
+    ...spec,
+    peakTorque: spec.peakTorque * 1.5 * power,
+    mu: spec.mu * 1.05 * (mods.grip ?? 1),
+    brakeForce: spec.brakeForce * 1.1 * (mods.brake ?? 1),
+    dragCoef: spec.dragCoef * 0.95 * (mods.drag ?? 1),
+  };
+  if (spec.electric)
+    out.electric = { force: spec.electric.force * 1.15 * power, power: spec.electric.power * 1.2 * power, vmax: spec.electric.vmax * 1.08 * (mods.vmax ?? 1) };
+  return out;
 }
 
 export interface Controls {
@@ -76,6 +139,8 @@ export interface Controls {
   brake: number; // 0..1
   steer: number; // -1..1 (right positive)
   handbrake: boolean;
+  /** nitro 0..1 (already ramped by the nitro system) */
+  boost?: number;
 }
 
 export class VehicleDynamics {
@@ -96,6 +161,10 @@ export class VehicleDynamics {
   ay = 0;
   /** extra grip multiplier (rain) */
   gripScale = 1;
+  /** aerodynamic drag multiplier (< 1 in a slipstream) */
+  dragScale = 1;
+  /** nitro applied in the last step 0..1 */
+  boostOut = 0;
   private shiftTimer = 0;
   private reverseHold = 0;
 
@@ -138,38 +207,52 @@ export class VehicleDynamics {
       brake = t;
     }
 
-    // automatic gearbox
-    const wheelRpm = (absV / (2 * Math.PI * S.wheelRadius)) * 60;
-    if (this.gear > 0) {
-      this.shiftTimer -= dt;
-      const ratio = S.gears[this.gear - 1] * S.finalDrive;
-      const rpm = wheelRpm * ratio;
-      const upAt = lerp(2600, 6000, throttle);
-      if (this.shiftTimer <= 0) {
-        if (rpm > upAt && this.gear < S.gears.length) {
-          this.gear++;
-          this.shiftTimer = 0.45;
-        } else if (this.gear > 1) {
-          const lowerRpm = wheelRpm * S.gears[this.gear - 2] * S.finalDrive;
-          if (rpm < 1300 || (throttle > 0.85 && lowerRpm < 5200 && rpm < 3200)) {
-            this.gear--;
-            this.shiftTimer = 0.35;
+    const boost = this.gear > 0 ? clamp(c.boost ?? 0, 0, 1) : 0;
+    let fDrive = 0;
+    if (S.electric) {
+      // single-speed hub motor: constant force up to the power limit, cut by the speed limiter
+      const E = S.electric;
+      const cap = E.vmax * (1 + NITRO_EBIKE_CAP * boost);
+      if (this.gear > 0) fDrive = Math.min(E.force, E.power / Math.max(absV, 1)) * throttle * (1 - smoothstep(cap - 0.8, cap + 0.2, absV));
+      else if (this.gear === -1) fDrive = -E.force * 0.3 * throttle * (1 - smoothstep(1.2, 2, absV));
+      // "rpm" of the motor (audio, rev display): proportional to road speed
+      this.rpm += ((absV / E.vmax) * S.redline - this.rpm) * Math.min(1, dt * 10);
+    } else {
+      // automatic gearbox
+      const wheelRpm = (absV / (2 * Math.PI * S.wheelRadius)) * 60;
+      if (this.gear > 0) {
+        this.shiftTimer -= dt;
+        const ratio = S.gears[this.gear - 1] * S.finalDrive;
+        const rpm = wheelRpm * ratio;
+        const upAt = lerp(2600, 6000, throttle);
+        if (this.shiftTimer <= 0) {
+          if (rpm > upAt && this.gear < S.gears.length) {
+            this.gear++;
+            this.shiftTimer = 0.45;
+          } else if (this.gear > 1) {
+            const lowerRpm = wheelRpm * S.gears[this.gear - 2] * S.finalDrive;
+            if (rpm < 1300 || (throttle > 0.85 && lowerRpm < 5200 && rpm < 3200)) {
+              this.gear--;
+              this.shiftTimer = 0.35;
+            }
           }
         }
       }
+      const gearRatio = this.gear > 0 ? S.gears[this.gear - 1] : this.gear === -1 ? 3.3 : 0;
+      const engineRpm = Math.max(S.idleRpm, wheelRpm * gearRatio * S.finalDrive);
+      const shifting = this.shiftTimer > 0.2;
+      this.rpm += (clamp(engineRpm + (absV < 1 ? throttle * 2500 : 0), S.idleRpm, S.redline + 200) - this.rpm) * Math.min(1, dt * 12);
+      const torque = this.torqueAt(this.rpm) * (shifting ? 0.25 : 1);
+      if (gearRatio && this.rpm < S.redline) fDrive = (torque * gearRatio * S.finalDrive * 0.88 * throttle) / S.wheelRadius;
+      if (this.gear === -1) fDrive = -fDrive;
     }
-    const gearRatio = this.gear > 0 ? S.gears[this.gear - 1] : this.gear === -1 ? 3.3 : 0;
-    const engineRpm = Math.max(S.idleRpm, wheelRpm * gearRatio * S.finalDrive);
-    const shifting = this.shiftTimer > 0.2;
-    this.rpm += (clamp(engineRpm + (absV < 1 ? throttle * 2500 : 0), S.idleRpm, S.redline + 200) - this.rpm) * Math.min(1, dt * 12);
-    const torque = this.torqueAt(this.rpm) * (shifting ? 0.25 : 1);
-    let fDrive = 0;
-    if (gearRatio && this.rpm < S.redline) fDrive = (torque * gearRatio * S.finalDrive * 0.88 * throttle) / S.wheelRadius;
-    if (this.gear === -1) fDrive = -fDrive;
-    this.throttleOut = throttle;
+    // nitro: extra thrust on top of the engine (still limited by the tyres below)
+    if (boost > 0 && S.nitroForce) fDrive += boost * S.nitroForce;
+    this.boostOut = boost;
+    this.throttleOut = Math.max(throttle, boost);
 
     // resistive forces
-    const fDrag = S.dragCoef * v * absV;
+    const fDrag = S.dragCoef * this.dragScale * v * absV;
     const fRoll = S.rollCoef * v;
     const fGrade = m * 9.81 * Math.sin(Math.atan(grade));
     let fBrake = 0;

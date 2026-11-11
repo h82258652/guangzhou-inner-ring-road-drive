@@ -6,7 +6,7 @@
  * clearance where decks overlap (double-deck sections and crossings), and
  * ground anchoring of ramp terminals.
  */
-import type { Edge, Network } from './network';
+import { type Edge, isSurfaceLink, type Network } from './network';
 import { clamp } from '../../src/shared/math';
 
 export const GRADE_MAIN = 0.05;
@@ -99,7 +99,7 @@ function buildProfiles(net: Network) {
   return { profiles, locate };
 }
 
-export function solveElevation(net: Network): { violations: number; maxGrade: number } {
+export function solveElevation(net: Network): { violations: number; maxGrade: number; details: { a: number; ia: number; b: number; ib: number; dy: number }[] } {
   const { profiles, locate } = buildProfiles(net);
 
   // couplings (ramp sample -> main/through sample)
@@ -147,6 +147,9 @@ export function solveElevation(net: Network): { violations: number; maxGrade: nu
         if (e.layer[e.pts.length - 1] === 0) anchors.push(locate(e, e.pts.length - 1));
       }
   }
+  // at-grade links between a connector and a ramp of the ring run on the street
+  for (const e of net.edges)
+    for (let i = 0; i < e.pts.length; i++) if (isSurfaceLink(e.chain[clamp(e.srcWay[i], 0, e.chain.length - 1)].way.id)) anchors.push(locate(e, i));
 
   // overlap pairs (computed on the final horizontal geometry)
   const pairs: Pair[] = [];
@@ -318,17 +321,23 @@ export function solveElevation(net: Network): { violations: number; maxGrade: nu
   for (const e of net.edges) for (let i = 0; i < e.pts.length; i++) e.struct[i] = e.y[i] > 2.2 ? 1 : 0;
 
   let violations = 0;
+  const details: { a: number; ia: number; b: number; ib: number; dy: number }[] = [];
   for (const pr of pairs) {
     const ya = pr.pa.y[pr.ka];
     const yb = pr.pb.y[pr.kb];
-    if (Math.abs(ya - yb) < CLEARANCE - 0.6) violations++;
+    if (Math.abs(ya - yb) < CLEARANCE - 0.6) {
+      violations++;
+      const A = pr.pa.refs[pr.ka];
+      const B = pr.pb.refs[pr.kb];
+      details.push({ a: A.e.id, ia: A.i, b: B.e.id, ib: B.i, dy: ya - yb });
+    }
   }
   let maxGrade = 0;
   for (const p of profiles) {
     const n = p.refs.length;
     for (let k = 1; k < n + (p.closed ? 1 : 0); k++) maxGrade = Math.max(maxGrade, Math.abs(p.y[k % n] - p.y[k - 1]) / p.ds);
   }
-  return { violations, maxGrade };
+  return { violations, maxGrade, details };
 }
 
 
