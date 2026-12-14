@@ -69,6 +69,7 @@ type MeshSpec = [THREE.BufferGeometry | undefined, THREE.Material, boolean];
 export class Player {
   readonly dyn: VehicleDynamics;
   readonly tracker: RoadTracker;
+  readonly contactStart = { x: 0, z: 0 };
   readonly group = new THREE.Group();
   readonly body = new THREE.Group();
   readonly kind: VehicleKind;
@@ -308,6 +309,8 @@ export class Player {
     edge.frame(s, d, f);
     this.dyn.x = f.x;
     this.dyn.z = f.z;
+    this.contactStart.x = f.x;
+    this.contactStart.z = f.z;
     this.dyn.psi = Math.atan2(f.tz, f.tx);
     this.dyn.vx = speed;
     this.dyn.vy = 0;
@@ -317,6 +320,8 @@ export class Player {
     this.tracker.edge = edge;
     this.tracker.s = s;
     this.tracker.d = d;
+    this.tracker.terminal = null;
+    this.lastCollision = { impact: 0, side: 0, scraping: false };
     this.y = f.y;
     this.ride = 0;
     this.syncVisual(0);
@@ -333,29 +338,35 @@ export class Player {
     const roadHeading = Math.atan2(e.tz[i], e.tx[i]);
     const grade = e.gradeAt(t.s) * Math.cos(this.dyn.psi - roadHeading);
     this.dyn.step(dt, controls, grade);
+    const info = this.constrainToRoad();
+    if (t.terminal) {
+      // the ramp ends at a surface street: stop gently
+      this.dyn.vx *= 0.9;
+      this.dyn.vy *= 0.9;
+    }
+    this.lastCollision = info;
+    this.braking = controls.brake > 0.05 && this.dyn.gear !== -1;
+    return info;
+  }
+
+  /** Reproject after integration or after a vehicle contact moved the body. */
+  constrainToRoad() {
     const dyn = this.dyn;
     const body = {
       x: dyn.x,
       z: dyn.z,
       psi: dyn.psi,
       halfWidth: this.halfWidth,
-      halfLength: this.halfLength - 0.2,
+      halfLength: this.halfLength,
       yawRate: dyn.r,
       getVel: () => dyn.worldVelocity(),
       setVel: (vx: number, vz: number) => dyn.setWorldVelocity(vx, vz),
     };
-    const info = t.update(body);
+    const info = this.tracker.update(body);
     dyn.x = body.x;
     dyn.z = body.z;
     dyn.psi = body.psi;
     dyn.r = body.yawRate;
-    if (t.terminal) {
-      // the ramp ends at a surface street: stop gently
-      dyn.vx *= 0.9;
-      dyn.vy *= 0.9;
-    }
-    this.lastCollision = info;
-    this.braking = controls.brake > 0.05 && dyn.gear !== -1;
     return info;
   }
 

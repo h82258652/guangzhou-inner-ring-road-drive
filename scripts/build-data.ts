@@ -93,6 +93,10 @@ async function main() {
   console.log(`  ${net.edges.length} edges, A ${net.lines.A.length.toFixed(0)} m, B ${net.lines.B.length.toFixed(0)} m`);
   const elev = solveElevation(net);
   console.log(`  elevation: max grade ${(elev.maxGrade * 100).toFixed(1)}%, clearance conflicts ${elev.violations}`);
+  if (elev.violations) {
+    const { a, ia, b, ib, dy } = elev.details[0];
+    throw new Error(`Insufficient deck separation: edge ${a}[${ia}] over ${b}[${ib}] (${dy.toFixed(2)} m)`);
+  }
   computeSpeedLimits(net);
   const roads = loadGroundRoads();
   computeSectionNames(net, roads);

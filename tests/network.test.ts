@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { loadNetwork } from './helpers';
 import type { LineId } from '../src/shared/types';
+import { newFrame, newProjection } from '../src/road/Network';
 
 const net = loadNetwork();
 
@@ -14,6 +15,7 @@ describe('road network data', () => {
         const a = L.edges[k];
         const b = L.edges[(k + 1) % L.edges.length];
         expect(a.to).toBe(b.from);
+        expect(a.lanes[a.n - 1]).toBe(b.lanes[0]);
         // geometric continuity at the junction
         expect(Math.hypot(a.x[a.n - 1] - b.x[0], a.z[a.n - 1] - b.z[0])).toBeLessThan(0.05);
       }
@@ -37,15 +39,38 @@ describe('road network data', () => {
   });
 
   it('keeps grades drivable and decks above ground', () => {
-    let maxGrade = 0;
     for (const e of net.edges) {
+      for (const next of e.succ) expect(e.y[e.n - 1], `junction ${e.id} -> ${next.id}`).toBe(next.y[0]);
       for (let i = 1; i < e.n; i++) {
-        maxGrade = Math.max(maxGrade, Math.abs(e.y[i] - e.y[i - 1]) / e.ds);
+        // The exported heights are rounded to centimetres.
+        expect(Math.abs(e.y[i] - e.y[i - 1])).toBeLessThanOrEqual(e.ds * (e.kind === 'main' ? 0.05 : 0.08) + 0.0101);
+        if (e.ol[i] < 0 && e.or[i] < 0) expect(e.br[i] - e.bl[i]).toBeGreaterThan(3.2);
         expect(e.y[i]).toBeGreaterThanOrEqual(0);
         expect(e.y[i]).toBeLessThan(35);
       }
     }
-    expect(maxGrade).toBeLessThan(0.15);
+  });
+
+  it('joins the facing pavement edges across open tapers, including curved merges', () => {
+    const f = newFrame();
+    const p = newProjection();
+    let maxGap = 0;
+    let maxStep = 0;
+    for (const e of net.edges) {
+      for (const side of [-1, 1]) {
+        for (let i = 0; i < e.n; i++) {
+          const other = net.edges[(side < 0 ? e.ol : e.or)[i]];
+          if (!other) continue;
+          e.frame(i * e.ds, side < 0 ? e.bl[i] : e.br[i], f);
+          other.project(f.x, f.z, 0, p, other.n);
+          if (p.s <= 0 || p.s >= other.length || (side < 0 ? other.or : other.ol)[other.idx(p.s)] !== e.id) continue;
+          maxGap = Math.max(maxGap, other.blAt(p.s) - p.d, p.d - other.brAt(p.s));
+          maxStep = Math.max(maxStep, Math.abs(other.yAt(p.s) - f.y));
+        }
+      }
+    }
+    expect(maxGap).toBeLessThan(0.1);
+    expect(maxStep).toBeLessThan(0.1);
   });
 
   it('has numbered exits on both lines, including left-side exits', () => {

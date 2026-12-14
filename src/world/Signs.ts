@@ -103,22 +103,24 @@ export class Signs {
    */
   private createCameraGantry(edge: Edge, s0: number, kind: 'fixed' | 'section-start' | 'section-end'): SignInstance | null {
     const tries = shifts(6, 42, 42);
+    // The section sign hangs two metres below the beam.
+    const beam = kind === 'fixed' ? 6.6 : 7.4;
     const L =
-      layoutGantry(this.net, this.decks, edge, s0, 6.8, tries) ??
-      layoutCantilever(this.net, this.decks, edge, s0, 6.8, 2.3, 1, tries, 4, 9) ??
+      layoutGantry(this.net, this.decks, edge, s0, beam + 0.2, tries) ??
+      layoutCantilever(this.net, this.decks, edge, s0, beam + 0.2, 2.3, 1, tries, 4, 9) ??
       layoutUnderDeck(this.net, this.decks, edge, s0, tries);
     if (!L) return null;
     const { edge: e, s } = L;
     const i = e.idx(s);
     const g = this.framed(e, s, L.y);
     const right = e.brAt(s) + 0.9;
-    if ('left' in L) this.gantryFrame(g, L, 6.6, [0.35, 0.35], [0.18, 0.22]);
-    else if ('reach' in L) this.cantileverFrame(g, L, 6.6);
+    if ('left' in L) this.gantryFrame(g, L, beam, [0.35, 0.35], [0.18, 0.22]);
+    else if ('reach' in L) this.cantileverFrame(g, L, beam);
     // per lane: camera height under the beam, or just below the deck above (null: no camera over that lane)
     const mount = (k: number, z: number): number | null => {
       if ('ceilings' in L) return L.ceilings[k] === null ? null : L.ceilings[k]! - 0.15;
       if ('reach' in L && !(L.side > 0 ? z > L.post.d - L.reach + 0.4 : z < L.post.d + L.reach - 0.4)) return null;
-      return 6.6;
+      return beam;
     };
     const camMat = new THREE.MeshStandardMaterial({ color: 0xe9ecef, roughness: 0.5 });
     const lensMat = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.2, metalness: 0.5 });
@@ -143,14 +145,13 @@ export class Signs {
       }
     }
     const faces: SignInstance['faces'] = [];
-    const H = 6.6;
     if (kind !== 'fixed' && !('ceilings' in L) && mount(0, right - 3.9) !== null) {
       const w = 3.4;
       const h = 1.5;
       const geo = new THREE.PlaneGeometry(w, h);
       geo.rotateY(-Math.PI / 2);
       const mesh = new THREE.Mesh(geo, this.placeholder);
-      mesh.position.set(-0.05, H - 1.25, right - 2.2);
+      mesh.position.set(-0.05, beam - 1.25, right - 2.2);
       g.add(mesh);
       faces.push({
         mesh,
@@ -192,11 +193,11 @@ export class Signs {
       case 'speed':
         return layoutPole(this.net, this.decks, e, s, 3.2, 1, shifts(10, 80, 50, true));
       case 'camera':
-        return layoutPole(this.net, this.decks, e, s, 3.3, 1, shifts(10, 40, 100));
+        return layoutPole(this.net, this.decks, e, s, 3.3, 1, shifts(10, 40, 100), 0.95);
       case 'exit-gore': {
         const x = this.exitInfo(spec);
-        // on the ramp, after the gore nose: on the barrier facing away from the main line
-        return x ? layoutPole(this.net, this.decks, e, s, 3.5, x.side === 'right' ? 1 : -1, shifts(10, 80, 70, true), 1.35) : null;
+        // The wide panel may only fit in a short gap in the median.
+        return x ? layoutPole(this.net, this.decks, e, s, 3.5, x.side === 'right' ? 1 : -1, shifts(2, 80, 70, true), 1.35) : null;
       }
       default:
         return null;
@@ -234,12 +235,12 @@ export class Signs {
       return [w2, L.post.d - L.side * (w2 / 2 + 0.08)];
     };
     const pole = (height: number) => {
-      if (!('post' in L)) return 0;
+      if (!('panelD' in L)) return 0;
       // behind the panel, not through its face
       const post = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, height, 6), this.metal);
       post.position.set(0.2, height / 2, L.post.d);
       g.add(post);
-      return L.post.d;
+      return L.panelD;
     };
     const line = spec.line;
     switch (spec.kind) {
@@ -249,14 +250,21 @@ export class Signs {
         if (!x) return null;
         gantry(9.0);
         const right = x.side === 'right';
-        const [w, z] = fit(8.2, right ? br - 8.2 / 2 + 0.3 : bl + 8.2 / 2 - 0.3);
-        const h = (3.6 * w) / 8.2;
         const now = spec.kind === 'exit-now';
+        // Fit both panels over this carriageway, even if the gantry also
+        // spans another road. Leave a 30 cm gap and keep the original aspect ratios.
+        const paired = now && 'left' in L;
+        const scale = paired ? Math.min(1, (br - bl + 0.3) / (8.2 + 5.4)) : 1;
+        const width = 8.2 * scale;
+        const [w, z] = fit(width, right ? br + 0.3 - width / 2 : bl - 0.3 + width / 2);
+        const h = (3.6 * w) / 8.2;
         panel(w, h, z, 9.0 - h / 2 + 0.25, (g2, W, H) => drawExitSign(g2, W, H, x, now ? null : spec.distanceText ?? '', right));
         // lane guidance panel over the through lanes (gantries only)
-        if (now && 'left' in L) {
-          const z2 = right ? bl + 3.2 : br - 3.2;
-          panel(5.4, 2.6, z2, 9.0 - 1.05, (g2, W, H) => drawThroughSign(g2, W, H, x.line, right));
+        if (paired) {
+          const w2 = 5.4 * scale;
+          const h2 = 2.6 * scale;
+          const z2 = right ? bl - 0.3 + w2 / 2 : br + 0.3 - w2 / 2;
+          panel(w2, h2, z2, 9.25 - h2 / 2, (g2, W, H) => drawThroughSign(g2, W, H, x.line, right));
         }
         break;
       }
@@ -306,6 +314,7 @@ export class Signs {
       default:
         return null;
     }
+    for (const face of faces) face.mesh.name = 'signFace';
     g.traverse((o) => {
       (o as THREE.Mesh).castShadow = true;
     });

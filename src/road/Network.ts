@@ -174,6 +174,20 @@ export class Edge {
     return Math.floor((d + w / 2) / this.laneWidth);
   }
 
+  /** Pick the correct pass of a self-crossing ramp before projecting in XZ. */
+  projectAtHeight(x: number, z: number, y: number, out: Projection) {
+    let best = 0;
+    let nearest = Infinity;
+    for (let i = 0; i < this.n; i += 3) {
+      const distance = (this.x[i] - x) ** 2 + (this.z[i] - z) ** 2 + 4 * (this.y[i] - y) ** 2;
+      if (distance < nearest) {
+        nearest = distance;
+        best = i;
+      }
+    }
+    return this.project(x, z, best * this.ds, out, 16);
+  }
+
   /**
    * Projects (x, z) onto the centreline near sHint. Returns s (may be < 0 or
    * > length when beyond the ends) and signed lateral offset d.
@@ -317,8 +331,10 @@ export class RoadNetwork {
     let bestScore = Infinity;
     const p = newProjection();
     for (const e of this.edgesNear(x, z, 90)) {
-      e.project(x, z, 0, p, e.n);
-      if (p.s < 0 || p.s > e.length) continue;
+      if (y === undefined) e.project(x, z, 0, p, e.n);
+      else e.projectAtHeight(x, z, y, p);
+      if (p.s < -0.01 || p.s > e.length + 0.01) continue;
+      p.s = Math.max(0, Math.min(e.length, p.s));
       const inside = p.d >= e.blAt(p.s) - 0.5 && p.d <= e.brAt(p.s) + 0.5;
       let score = p.dist + (inside ? 0 : 50);
       if (y !== undefined) score += Math.abs(e.yAt(p.s) - y) * 4;

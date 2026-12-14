@@ -168,16 +168,19 @@ export class App {
     roadMaterials();
     this.roads = buildRoads(this.net, this.decks);
     this.scene.add(this.roads.group);
+    this.rig.obstacles.add(this.roads.group);
     if (cityData) {
       this.status('生成城市建筑与珠江…', 0.62);
       await frame();
       const q = QUALITY[this.settings.quality];
       this.city = buildCity(cityData, { trees: q.trees, infill: q.infill, decks: this.decks });
       this.scene.add(this.city.group);
+      this.rig.obstacles.add(this.city.group);
       this.status('生成地标…', 0.82);
       await frame();
       this.landmarks = buildLandmarks(cityData.landmarks, this.city.terrain);
       this.scene.add(this.landmarks.group);
+      this.rig.obstacles.add(this.landmarks.group);
     } else {
       const ground = new THREE.Mesh(new THREE.PlaneGeometry(30000, 30000), new THREE.MeshStandardMaterial({ color: 0x7c7f78, roughness: 1 }));
       ground.rotation.x = -Math.PI / 2;
@@ -188,6 +191,7 @@ export class App {
     await frame();
     this.signs = new Signs(this.net, this.decks);
     this.scene.add(this.signs.group);
+    this.rig.obstacles.add(this.signs.group);
     this.traffic = new Traffic(this.net);
     this.scene.add(this.traffic.group);
     this.hud = new Hud(this.root);
@@ -227,7 +231,10 @@ export class App {
     this.env.drawDistance = q.drawDistance;
     this.camera.far = q.drawDistance * 6;
     this.camera.updateProjectionMatrix();
-    if (this.city && this.cityData && q.trees) ensureTrees(this.city, this.cityData, this.decks);
+    if (this.city && this.cityData && q.trees && !this.city.treeChunks.length) {
+      ensureTrees(this.city, this.cityData, this.decks);
+      for (const t of this.city.treeChunks) this.rig.obstacles.add(t);
+    }
     if (this.city) for (const t of this.city.treeChunks) t.visible = q.trees;
     if (q.bloom && !this.composer) {
       this.composer = new EffectComposer(this.renderer);
@@ -609,6 +616,7 @@ export class App {
     const y = loc.edge.yAt(loc.s);
     const t = performance.now() / 1000;
     this.camera.position.set(f.x + f.nx * (14 + Math.sin(t * 0.1) * 6), y + 9 + Math.sin(t * 0.07) * 4, f.z + f.nz * (14 + Math.sin(t * 0.1) * 6));
+    this.rig.avoidObstacles(dt, new THREE.Vector3(f.x, y + 2.2, f.z));
     this.camera.lookAt(fa.x, ahead.edge.yAt(ahead.s) + 2, fa.z);
     this.traffic.update(dt, null, this.camera.position);
     this.traffic.render(this.env.night, this.camera);
@@ -677,6 +685,7 @@ export class App {
       carImpact = Math.max(carImpact, c.impact);
       touched.add(c.a === player ? c.b : c.a);
     }
+    if (steps || touched.size) impact = Math.max(impact, player.lastCollision.impact);
     this.nitroEvents(dt, player, rivals, touched);
     if (player.dyn.spec.electric) this.bikeEvents(dt, player, impact, carImpact, knockSide);
     this.carHitCooldown -= dt;
@@ -718,7 +727,7 @@ export class App {
     }
     this.flames?.update(dt, player.dyn.boostOut);
     this.rig.boost = player.dyn.boostOut;
-    this.rig.update(dt, player.group, player.body, player.dyn.vx, input.lookBack);
+    this.rig.update(dt, player.group, player.body, player.dyn.vx, input.lookBack, this.traffic.cars);
     this.traffic.render(this.env.night, this.camera);
 
     // rules & session

@@ -78,7 +78,7 @@ export class Autopilot {
       z: d.z,
       psi: d.psi,
       halfWidth: d.spec.halfWidth,
-      halfLength: d.spec.halfLength - 0.2,
+      halfLength: d.spec.halfLength,
       yawRate: d.r,
       getVel: () => d.worldVelocity(),
       setVel: (vx: number, vz: number) => d.setWorldVelocity(vx, vz),

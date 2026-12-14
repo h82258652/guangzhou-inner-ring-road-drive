@@ -5,6 +5,7 @@ import { newFrame, type Edge } from '../src/road/Network';
 import { type Car, Traffic, type PlayerProxy } from '../src/traffic/Traffic';
 import type { LineId } from '../src/shared/types';
 import { fromLeftEdge } from '../src/race/RaceDriver';
+import { obbOverlap, trafficBox } from '../src/vehicle/Collision';
 
 const net = loadNetwork();
 
@@ -128,7 +129,80 @@ describe('traffic in a race', () => {
   });
 });
 
+describe('traffic clearance', () => {
+  it('starts rush hour without overlapping vehicles after spawn jitter', () => {
+    const traffic = new Traffic(net, { render: false });
+    traffic.density = 'rush';
+    traffic.populate('A', 650);
+    const cars = traffic.cars;
+    expect(cars.length).toBeGreaterThan(300);
+    for (let i = 0; i < cars.length; i++) {
+      const a = cars[i];
+      for (let j = 0; j < i; j++) {
+        const b = cars[j];
+        if (Math.abs(a.y - b.y) > 3 || Math.hypot(a.x - b.x, a.z - b.z) > 15) continue;
+        expect(obbOverlap(trafficBox(a), trafficBox(b)), `cars ${a.id}, ${b.id}`).toBeNull();
+      }
+    }
+  });
+
+  it('does not commit two side-by-side drivers to the same gap', () => {
+    const traffic = new Traffic(net, { render: false });
+    traffic.populate('A', 15380);
+    const { edge, s } = net.atLineS('A', 15380);
+    const cars = traffic.cars.slice(0, 2);
+    traffic.cars = cars;
+    const target = edge.laneCenter(s, 1);
+    const focus = new THREE.Vector3(edge.x[edge.idx(s)], edge.yAt(s), edge.z[edge.idx(s)]);
+    cars.forEach((c, i) => {
+      const d = edge.laneCenter(s, i * 2);
+      Object.assign(c, { edge, s: s + i, d, dTarget: d, v: 10, prepD: target, prepT: 0, lcTimer: 10, exit: null });
+    });
+    traffic.update(1 / 30, null, focus);
+    expect(cars.filter((c) => c.dTarget === target)).toHaveLength(1);
+  });
+
+  it('queues before the B-line lane drop and merges once the adjacent lane clears', () => {
+    const traffic = new Traffic(net, { render: false });
+    traffic.populate('B', 15500);
+    const car = traffic.cars[0];
+    const { edge } = net.atLineS('B', 15548);
+    const d = edge.laneCenter(1, 2);
+    Object.assign(car, { edge, s: 1, d, dTarget: d, v: 8, lcTimer: 10, exit: null });
+    traffic.cars = [car];
+    traffic.density = 'none';
+    const focus = new THREE.Vector3(edge.x[0], edge.y[0], edge.z[0]);
+    for (let i = 0; i < 150; i++) {
+      const mid = edge.laneCenter(car.s, 1);
+      const f = edge.frame(car.s, mid, newFrame());
+      const alongside = { edge, s: car.s, d: mid, v: car.v, len: 4.7, width: 1.8, x: f.x, z: f.z, heading: Math.atan2(f.tz, f.tx) };
+      traffic.update(1 / 30, alongside, focus);
+    }
+    expect(edge.lanesAt(car.s)).toBeGreaterThan(2.75);
+    expect(car.v).toBeLessThan(1);
+    for (let i = 0; i < 600 && car.s < 110; i++) traffic.update(1 / 30, null, focus);
+    expect(car.s).toBeGreaterThanOrEqual(110);
+    expect(Math.abs(car.d - edge.laneCenter(car.s, 1))).toBeLessThan(0.5);
+  });
+});
+
 describe('traffic on ramps', () => {
+  it('allows a bus waiting just before a short opening to merge when the lane is clear', () => {
+    const traffic = new Traffic(net, { render: false });
+    traffic.populate('A', 0);
+    const bus = traffic.cars.find((c) => c.len > 10)!;
+    const en = net.entrances.find((e) => e.line === 'A' && e.name === '厚德路')!;
+    const edge = net.edges[en.edge];
+    const s = edge.length - 90;
+    const f = edge.frame(s, 0, newFrame());
+    const focus = new THREE.Vector3(f.x, f.y, f.z);
+    Object.assign(bus, { edge, s, d: 0, dTarget: 0, lcTimer: 0, v: 4, exit: null });
+    traffic.cars = [bus];
+    for (let i = 0; i < 45 * 30 && bus.edge === edge; i++) traffic.update(1 / 30, null, focus);
+    expect(bus.edge.kind).toBe('main');
+    expect(bus.edge.line).toBe('A');
+  });
+
   for (const line of ['A', 'B'] as LineId[]) {
     it(`cars leave line ${line} by exit ramps and join it from entrance ramps`, () => {
       // ~15 km: past a dozen entrances, including short ones with nowhere for a car to wait

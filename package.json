@@ -10,6 +10,7 @@
     "build": "tsc --noEmit -p tsconfig.json && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "check:clearance": "vitest run tests/clearance.test.ts tests/geometry.test.ts --reporter=verbose --silent=false",
     "e2e": "playwright test",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "data:fetch": "tsx scripts/fetch-osm.ts",

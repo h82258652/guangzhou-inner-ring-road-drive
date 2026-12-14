@@ -40,10 +40,23 @@ function conflicts(x: number, z: number, r: number, y0: number, y1: number, stan
 }
 
 describe('roadside furniture keeps clear of the roadways', () => {
+  it('sees both passes where an entrance ramp crosses itself', () => {
+    const entry = net.entrances.find((e) => e.line === 'A' && e.name === '厚德路')!;
+    const ramp = net.edges[entry.edge];
+    const f = ramp.frame(34, 0, newFrame());
+    const hits = decks.at(f.x, f.z).filter((h) => h.edge === ramp).sort((a, b) => a.y - b.y);
+    expect(hits).toHaveLength(2);
+    expect(hits[1].y - hits[0].y).toBeGreaterThan(TRAFFIC_HEADROOM + GIRDER_DEPTH);
+    // On the outside of the lane, the upper centreline is closer in plan.
+    ramp.frame(32, 1.5, f);
+    const loc = net.locate(f.x, f.z, f.y)!;
+    expect(loc.edge.id).toBe(ramp.id);
+    expect(loc.s).toBeCloseTo(32, 1);
+  });
+
   it('places every sign support outside carriageways and below no deck', () => {
     const signs = new Signs(net, decks);
-    // practically every sign finds a spot (one sits where OSM decks overlap)
-    expect(signs.skipped.length).toBeLessThanOrEqual(2);
+    expect(signs.skipped).toEqual([]);
     // every enforcement camera is in the scene (a camera nobody can see must not flash)
     expect(signs.cameras.length).toBe(net.cameras.length);
     const f = newFrame();

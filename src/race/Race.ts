@@ -199,9 +199,8 @@ export class Race {
         m.project(c.x, c.z, m.length / 2, proj, m.n);
         if (proj.s < 0 || proj.s > m.length) continue;
         // about to merge: claims the outer lane on its side
-        const merging = side < 0 ? c.dTarget < c.edge.blAt(c.s) : c.dTarget > c.edge.brAt(c.s);
         const lanes = Math.max(1, Math.round(m.lanesAt(proj.s)));
-        out.push({ owner: c, ls: this.net.lineS(m, proj.s)!, fromLeft: fromLeftEdge(m, proj.s, proj.d), v: c.v, len: c.len, width: c.width, lane: merging ? (side < 0 ? lanes - 1 : 0) : undefined });
+        out.push({ owner: c, ls: this.net.lineS(m, proj.s)!, fromLeft: fromLeftEdge(m, proj.s, proj.d), v: c.v, len: c.len, width: c.width, lane: c.merging ? (side < 0 ? lanes - 1 : 0) : undefined });
         continue;
       }
       if (c.edge.line !== line) continue;

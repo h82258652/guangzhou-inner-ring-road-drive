@@ -16,6 +16,7 @@ export const TRAFFIC_HEADROOM = 5.2;
 export const GIRDER_DEPTH = 2.0;
 export const BARRIER_WIDTH = 0.55;
 export const BARRIER_HEIGHT = 1.1;
+export const LAMP_SPACING = 36;
 
 export interface DeckHit {
   edge: Edge;
@@ -26,6 +27,7 @@ export interface DeckHit {
   y: number;
   /** lowest deck surface of this edge within the queried disc (a ramp may climb across it) */
   yMin: number;
+  yMax: number;
   bl: number;
   br: number;
 }
@@ -64,16 +66,14 @@ export class DeckIndex {
 
   /**
    * Decks whose band widened by `margin` overlaps the disc of radius r at (x, z).
-   * One hit per edge (the nearest segment).
+   * One hit per local pass. A loop ramp can pass through the same point twice.
    */
   at(x: number, z: number, r = 0, margin = 0): DeckHit[] {
-    const out = new Map<Edge, DeckHit & { dist: number }>();
+    const out: (DeckHit & { dist: number })[] = [];
     const c = this.cell;
-    const reach = Math.ceil(r / c);
-    const cx0 = Math.floor(x / c);
-    const cz0 = Math.floor(z / c);
-    for (let cx = cx0 - reach; cx <= cx0 + reach; cx++)
-      for (let cz = cz0 - reach; cz <= cz0 + reach; cz++) {
+    const reach = r + Math.max(0, margin - BARRIER_WIDTH - 1);
+    for (let cx = Math.floor((x - reach) / c); cx <= Math.floor((x + reach) / c); cx++)
+      for (let cz = Math.floor((z - reach) / c); cz <= Math.floor((z + reach) / c); cz++) {
         const list = this.grid.get(this.key(cx, cz));
         if (!list) continue;
         for (const code of list) {
@@ -94,16 +94,18 @@ export class DeckIndex {
           if (d + r <= bl - margin || d - r >= br + margin) continue;
           const dist = Math.abs(d - (bl + br) / 2);
           const y = e.y[i] + (e.y[i + 1] - e.y[i]) * t;
-          const prev = out.get(e);
+          const s = (i + t) * e.ds;
+          const prev = out.find((h) => h.edge === e && Math.abs(h.s - s) <= 2 * (r + e.ds + 1));
           const yMin = Math.min(prev?.yMin ?? Infinity, e.y[i], e.y[i + 1]);
-          if (prev && prev.dist <= dist) {
+          const yMax = Math.max(prev?.yMax ?? -Infinity, e.y[i], e.y[i + 1]);
+          if (prev) {
             prev.yMin = yMin;
-            continue;
-          }
-          out.set(e, { edge: e, s: (i + t) * e.ds, d, y, yMin, bl, br, dist });
+            prev.yMax = yMax;
+            if (dist < prev.dist) Object.assign(prev, { s, d, y, bl, br, dist });
+          } else out.push({ edge: e, s, d, y, yMin, yMax, bl, br, dist });
         }
       }
-    return [...out.values()];
+    return out;
   }
 
   /**
@@ -115,8 +117,8 @@ export class DeckIndex {
     for (const h of this.at(x, z, r, BARRIER_WIDTH)) {
       if (ignore.includes(h.edge)) continue;
       const inBand = Math.abs(h.d - (h.bl + h.br) / 2) < (h.br - h.bl) / 2 + r;
-      if (inBand && y1 > h.y - 0.3 && y0 < h.y + TRAFFIC_HEADROOM) return false;
-      if (!standsOn.includes(h.edge) && y1 > h.y - GIRDER_DEPTH && y0 < h.y + BARRIER_HEIGHT) return false;
+      if (inBand && y1 > h.yMin - 0.3 && y0 < h.yMax + TRAFFIC_HEADROOM) return false;
+      if (!standsOn.includes(h.edge) && y1 > h.yMin - GIRDER_DEPTH && y0 < h.yMax + BARRIER_HEIGHT) return false;
     }
     return true;
   }

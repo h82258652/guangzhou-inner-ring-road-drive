@@ -6,11 +6,16 @@
  * or a post / beam / panel through a deck above, is moved along the road.
  */
 import { type Edge, type RoadFrame, type RoadNetwork, newFrame } from '../road/Network';
-import type { DeckIndex } from '../road/Clearance';
+import { type DeckIndex, LAMP_SPACING, TRAFFIC_HEADROOM } from '../road/Clearance';
 
 /** lateral distance from a deck bound to the axis of a post standing on its barrier */
 export const POST_OFFSET = 0.38;
 const MAX_SPAN = 48;
+
+function lampSlot(e: Edge, s: number) {
+  const pole = (Math.floor(s / LAMP_SPACING) + 0.5) * LAMP_SPACING;
+  return Math.abs(s - pole) < 1 && pole < e.length && e.or[e.idx(pole)] < 0;
+}
 
 export interface Post {
   /** lateral offset in the frame of the sign's edge */
@@ -30,7 +35,7 @@ export interface GantryLayout {
   shift: number;
 }
 
-export interface PoleLayout {
+interface SinglePost {
   edge: Edge;
   s: number;
   y: number;
@@ -39,8 +44,12 @@ export interface PoleLayout {
   shift: number;
 }
 
+export interface PoleLayout extends SinglePost {
+  panelD: number;
+}
+
 /** Single post on one barrier with an arm reaching `reach` metres over the carriageway (F-type support). */
-export interface CantileverLayout extends PoleLayout {
+export interface CantileverLayout extends SinglePost {
   reach: number;
 }
 
@@ -94,6 +103,7 @@ export function layoutGantry(net: RoadNetwork, idx: DeckIndex, edge: Edge, s: nu
     const loc = locate(net, edge, s, shift);
     if (!loc) continue;
     const { edge: e, s: ss } = loc;
+    if (lampSlot(e, ss)) continue;
     e.frame(ss, 0, f);
     const y = e.yAt(ss);
     const right = spanSide(idx, e, ss, f, y, 1);
@@ -141,6 +151,7 @@ export function layoutCantilever(
     e.frame(ss, 0, f);
     for (const side of [prefer, -prefer] as (-1 | 1)[]) {
       if ((side > 0 ? e.or[i] : e.ol[i]) >= 0) continue;
+      if (side > 0 && lampSlot(e, ss)) continue;
       const d0 = (side > 0 ? e.brAt(ss) : e.blAt(ss)) + side * POST_OFFSET;
       if (!idx.clear(f.x + f.nx * d0, f.z + f.nz * d0, 0.27, y, y + top + 0.45, [e])) continue;
       // reach inwards while the arm and the panel below it stay clear
@@ -171,7 +182,7 @@ export interface UnderDeckLayout {
  * the lanes the upper deck covers (at a height between `minH` and `maxH`)
  * get their camera hung from its underside. Prefers spots where it covers most lanes.
  */
-export function layoutUnderDeck(net: RoadNetwork, idx: DeckIndex, edge: Edge, s: number, tries: number[], minH = 4.8, maxH = 8): UnderDeckLayout | null {
+export function layoutUnderDeck(net: RoadNetwork, idx: DeckIndex, edge: Edge, s: number, tries: number[], minH = TRAFFIC_HEADROOM + 0.8, maxH = 8): UnderDeckLayout | null {
   const f = newFrame();
   let best: UnderDeckLayout | null = null;
   let bestCount = 0;
@@ -213,12 +224,16 @@ export function layoutPole(net: RoadNetwork, idx: DeckIndex, edge: Edge, s: numb
     for (const side of [prefer, -prefer] as (-1 | 1)[]) {
       // open sides (gore areas) have no barrier to stand on
       if ((side > 0 ? e.or[i] : e.ol[i]) >= 0) continue;
+      const noise = side > 0 ? e.noiseR : e.noiseL;
+      if (noise[i] || noise[i - 1] || (side > 0 && lampSlot(e, ss))) continue;
       const d = (side > 0 ? e.brAt(ss) : e.blAt(ss)) + side * POST_OFFSET;
       e.frame(ss, d, f);
       if (!idx.clear(f.x, f.z, 0.12, y, y + top + 0.2, [e])) continue;
-      // the panel may overhang the shoulder of its own carriageway, but nothing else
-      if (!idx.clear(f.x, f.z, panelR, y + top - 1.3, y + top + 0.3, [e], [e])) continue;
-      return { edge: e, s: ss, y, post: { d, base: y, deck: e }, side, shift };
+      // Mount the panel off-centre on its post, away from passing buses.
+      const panelD = d + side * (panelR + 0.08 - POST_OFFSET);
+      e.frame(ss, panelD, f);
+      if (!idx.clear(f.x, f.z, panelR, y + top - 0.7, y + top + 0.7, [e])) continue;
+      return { edge: e, s: ss, y, post: { d, base: y, deck: e }, panelD, side, shift };
     }
   }
   return null;

@@ -7,7 +7,7 @@ import { loadCache, geomToXZ, assembleMultipolygon, numTag, proj, type OsmWay, t
 import { BBOX_CITY } from './config';
 import type { Network } from './network';
 import { Raster, floodFill, traceContours } from './raster';
-import { type V2, polygonArea, simplify, signedAreaMap, pointInPolygon, dist2 } from '../../src/shared/polyline';
+import { type V2, polygonArea, simplify, signedAreaMap, pointInPolygon, dist2, distToPolygonEdge } from '../../src/shared/polyline';
 import { hash01, mulberry32, clamp, smoothstep } from '../../src/shared/math';
 import type { BuildingRec, CityFile, LandmarkRec } from '../../src/shared/types';
 
@@ -38,10 +38,8 @@ function closedRing(pts: V2[]): V2[] {
 /* ------------------------------------------------------------------ */
 
 interface ExpressSample {
-  x: number;
-  z: number;
+  p: V2;
   hw: number;
-  y: number;
 }
 
 function expressGrid(net: Network) {
@@ -53,32 +51,28 @@ function expressGrid(net: Network) {
       const k = `${Math.floor(p[0] / cell)},${Math.floor(p[1] / cell)}`;
       let a = grid.get(k);
       if (!a) grid.set(k, (a = []));
-      a.push({ x: p[0], z: p[1], hw: Math.max(-e.bl[i], e.br[i]) + 0.6, y: e.y[i] });
+      a.push({ p, hw: Math.max(-e.bl[i], e.br[i]) + 0.6 });
     }
   }
   return {
-    near(xmin: number, zmin: number, xmax: number, zmax: number): ExpressSample[] {
-      const out: ExpressSample[] = [];
+    conflicts(ring: V2[]) {
+      let xmin = Infinity;
+      let xmax = -Infinity;
+      let zmin = Infinity;
+      let zmax = -Infinity;
+      for (const [x, z] of ring) {
+        xmin = Math.min(xmin, x);
+        xmax = Math.max(xmax, x);
+        zmin = Math.min(zmin, z);
+        zmax = Math.max(zmax, z);
+      }
       for (let x = Math.floor((xmin - 15) / cell); x <= Math.floor((xmax + 15) / cell); x++)
-        for (let z = Math.floor((zmin - 15) / cell); z <= Math.floor((zmax + 15) / cell); z++) out.push(...(grid.get(`${x},${z}`) ?? []));
-      return out;
+        for (let z = Math.floor((zmin - 15) / cell); z <= Math.floor((zmax + 15) / cell); z++)
+          for (const { p, hw } of grid.get(`${x},${z}`) ?? [])
+            if (pointInPolygon(p, ring) || distToPolygonEdge(p, ring) < hw + 1) return true;
+      return false;
     },
   };
-}
-
-function distPointPolyEdge(p: V2, poly: V2[]) {
-  let best = Infinity;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const a = poly[j];
-    const b = poly[i];
-    const dx = b[0] - a[0];
-    const dz = b[1] - a[1];
-    const l2 = dx * dx + dz * dz;
-    let t = l2 > 0 ? ((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / l2 : 0;
-    t = clamp(t, 0, 1);
-    best = Math.min(best, Math.hypot(p[0] - (a[0] + dx * t), p[1] - (a[1] + dz * t)));
-  }
-  return best;
 }
 
 /* ---------------- buildings ---------------- */
@@ -370,26 +364,7 @@ export function buildCity(net: Network): CityResult {
     const area = polygonArea(ring);
     if (area < 12) continue;
     if (signedAreaMap(ring) < 0) ring = ring.slice().reverse();
-    // drop buildings conflicting with expressway decks
-    let xmin = Infinity;
-    let xmax = -Infinity;
-    let zmin = Infinity;
-    let zmax = -Infinity;
-    for (const p of ring) {
-      xmin = Math.min(xmin, p[0]);
-      xmax = Math.max(xmax, p[0]);
-      zmin = Math.min(zmin, p[1]);
-      zmax = Math.max(zmax, p[1]);
-    }
-    let conflict = false;
-    for (const s of xg.near(xmin, zmin, xmax, zmax)) {
-      const p: V2 = [s.x, s.z];
-      if (pointInPolygon(p, ring) || distPointPolyEdge(p, ring) < s.hw + 1.0) {
-        conflict = true;
-        break;
-      }
-    }
-    if (conflict) {
+    if (xg.conflicts(ring)) {
       dropped++;
       continue;
     }
@@ -480,7 +455,7 @@ export function buildCity(net: Network): CityResult {
           [lw / 2, ld / 2],
           [-lw / 2, ld / 2],
         ].map(([u, v]) => [px + u * ca - v * sa, pz + u * sa + v * ca] as V2);
-        if (!occ.polygonFree(corners, ALL_OCC)) continue;
+        if (!occ.polygonFree(corners, ALL_OCC) || xg.conflicts(corners)) continue;
         const r = rnd();
         let floors: number;
         if (d < 250) floors = r < 0.5 ? 6 + Math.floor(rnd() * 6) : r < 0.85 ? 10 + Math.floor(rnd() * 14) : 24 + Math.floor(rnd() * 16);
@@ -623,7 +598,8 @@ export function buildCity(net: Network): CityResult {
     const i = fm.ix(x);
     const j = fm.iz(z);
     if (i < 0 || j < 0 || i >= fm.w || j >= fm.h) return 1;
-    return smoothstep(30, 160, fd[j * fm.w + i] * fm.res);
+    // The 100 m ground triangles also interpolate vertices outside the road mask.
+    return Math.min(smoothstep(30, 160, fd[j * fm.w + i] * fm.res), smoothstep(200, 320, distAt(x, z)));
   };
   return { city, water: wr, flatten };
 }
@@ -689,7 +665,7 @@ function annotateNetwork(net: Network, buildings: BuildingRec[], wr: Raster, WAT
       for (let dz = -1; dz <= 1; dz++)
         for (const b of grid.get(`${cx + dx},${cz + dz}`) ?? []) {
           if (b.h < y + 3) continue;
-          if (distPointPolyEdge(p, b.poly) < maxD) return true;
+          if (distToPolygonEdge(p, b.poly) < maxD) return true;
         }
     return false;
   };

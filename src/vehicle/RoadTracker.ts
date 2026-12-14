@@ -3,6 +3,7 @@
  * across junctions and open (gore) sides, and resolves barrier collisions.
  */
 import { type Edge, type RoadNetwork, newProjection } from '../road/Network';
+import type { Box2 } from './Collision';
 
 export interface CollisionInfo {
   /** normal impact speed (m/s), 0 if none */
@@ -21,6 +22,34 @@ export interface TrackedBody {
   getVel(): [number, number];
   setVel(vx: number, vz: number): void;
   yawRate: number;
+}
+
+/** Allowed centre offsets for the whole body, not just its centre section.
+ * Near a barrier the nose and tail can be on different bends or tapers. */
+export function roadBounds(e: Edge, s: number, d: number, box: Box2) {
+  const i = e.idx(s);
+  const c = Math.cos(box.heading);
+  const sn = Math.sin(box.heading);
+  const ext = box.halfWidth * Math.abs(c * e.tx[i] + sn * e.tz[i]) + box.halfLength * Math.abs(sn * e.tx[i] - c * e.tz[i]);
+  const bl = e.blAt(s);
+  const br = e.brAt(s);
+  let left = e.ol[i] < 0 ? bl + ext : bl - 2.5;
+  let right = e.or[i] < 0 ? br - ext : br + 2.5;
+  const margin = box.halfLength > 4 ? 1.5 : 0.5;
+  if (d - ext < bl + margin || d + ext > br - margin) {
+    const p = newProjection();
+    for (const l of [-box.halfLength, box.halfLength]) {
+      for (const w of [-box.halfWidth, box.halfWidth]) {
+        e.project(box.x + c * l - sn * w, box.z + sn * l + c * w, s, p, 3);
+        if (p.s < 0 || p.s > e.length) continue;
+        const j = Math.floor(e.u(p.s));
+        const k = Math.min(j + 1, e.n - 1);
+        if (e.ol[j] < 0 && e.ol[k] < 0) left = Math.max(left, d + e.blAt(p.s) - p.d);
+        if (e.or[j] < 0 && e.or[k] < 0) right = Math.min(right, d + e.brAt(p.s) - p.d);
+      }
+    }
+  }
+  return { left, right };
 }
 
 export class RoadTracker {
@@ -74,6 +103,14 @@ export class RoadTracker {
       if (p.s < 0) {
         const prev = this.pickNext(e.pred, body.x, body.z, 1);
         if (!prev) {
+          // Reverse at the start of an entrance: clamp the actual car too.
+          const tx = e.tx[0];
+          const tz = e.tz[0];
+          body.x = e.x[0] - tz * p.d;
+          body.z = e.z[0] + tx * p.d;
+          const [vx, vz] = body.getVel();
+          const along = vx * tx + vz * tz;
+          if (along < 0) body.setVel(vx - along * tx, vz - along * tz);
           p.s = 0;
           break;
         }
@@ -88,41 +125,21 @@ export class RoadTracker {
     this.s = Math.max(0, Math.min(e.length, p.s));
     this.d = p.d;
 
-    // lateral extent of the body relative to the road direction
-    const i = e.idx(this.s);
-    const rel = body.psi - Math.atan2(e.tz[i], e.tx[i]);
-    const ext = body.halfWidth * Math.abs(Math.cos(rel)) + body.halfLength * Math.abs(Math.sin(rel));
-    const bl = e.blAt(this.s);
-    const br = e.brAt(this.s);
-
     // crossing into an adjacent edge through an open side
-    if (this.d > br && e.or[i] >= 0) {
-      if (this.transfer(e.or[i], body)) return info;
-    } else if (this.d < bl && e.ol[i] >= 0) {
-      if (this.transfer(e.ol[i], body)) return info;
-    }
+    const at = e.idx(this.s);
+    if (this.d > e.brAt(this.s) && e.or[at] >= 0) this.transfer(e.or[at], body);
+    else if (this.d < e.blAt(this.s) && e.ol[at] >= 0) this.transfer(e.ol[at], body);
 
-    const rightBarrier = e.or[i] < 0;
-    const leftBarrier = e.ol[i] < 0;
+    e = this.edge;
+    const i = e.idx(this.s);
+    const { left, right } = roadBounds(e, this.s, this.d, {
+      x: body.x, z: body.z, heading: body.psi, halfLength: body.halfLength, halfWidth: body.halfWidth,
+    });
     const nx = -e.tz[i];
     const nz = e.tx[i];
-    let pen = 0;
-    let side: -1 | 0 | 1 = 0;
-    if (rightBarrier && this.d + ext > br) {
-      pen = this.d + ext - br;
-      side = 1;
-    } else if (leftBarrier && this.d - ext < bl) {
-      pen = this.d - ext - bl;
-      side = -1;
-    } else if (!rightBarrier && this.d > br + 2.5) {
-      // fell off an open side without a neighbour (should not happen) — clamp
-      pen = this.d - br - 2.5;
-      side = 1;
-    } else if (!leftBarrier && this.d < bl - 2.5) {
-      pen = this.d - bl + 2.5;
-      side = -1;
-    }
+    const side = this.d > right ? 1 : this.d < left ? -1 : 0;
     if (side !== 0) {
+      const pen = this.d - (side > 0 ? right : left);
       body.x -= nx * pen;
       body.z -= nz * pen;
       this.d -= pen;
@@ -137,7 +154,7 @@ export class RoadTracker {
         // friction while scraping along the wall
         vt *= Math.max(0.55, 1 - 0.04 - info.impact * 0.035);
         // align the car with the barrier
-        const along = Math.cos(rel) >= 0 ? 0 : Math.PI;
+        const along = Math.cos(body.psi - Math.atan2(tz, tx)) >= 0 ? 0 : Math.PI;
         const target = Math.atan2(tz, tx) + along;
         let dpsi = target - body.psi;
         dpsi = Math.atan2(Math.sin(dpsi), Math.cos(dpsi));
@@ -151,32 +168,17 @@ export class RoadTracker {
     return info;
   }
 
-  private transfer(id: number, body: TrackedBody): boolean {
+  private transfer(id: number, body: TrackedBody) {
     const n = this.net.edges[id];
-    const p = this.proj;
-    n.project(body.x, body.z, this.guessS(n, body.x, body.z), p, 30);
-    if (p.s < -1 || p.s > n.length + 1) return false;
+    const y = this.y;
+    const p = n.projectAtHeight(body.x, body.z, y, this.proj);
+    if (p.s < -1 || p.s > n.length + 1 || Math.abs(n.yAt(p.s) - y) > 1) return;
     const bl = n.blAt(p.s);
     const br = n.brAt(p.s);
-    if (p.d < bl - 0.3 || p.d > br + 0.3) return false;
+    if (p.d < bl - 0.3 || p.d > br + 0.3) return;
     this.edge = n;
     this.s = Math.max(0, Math.min(n.length, p.s));
     this.d = p.d;
-    return true;
-  }
-
-  private guessS(n: Edge, x: number, z: number) {
-    // coarse nearest sample search
-    let best = 0;
-    let bd = Infinity;
-    for (let i = 0; i < n.n; i += 4) {
-      const d = (n.x[i] - x) ** 2 + (n.z[i] - z) ** 2;
-      if (d < bd) {
-        bd = d;
-        best = i;
-      }
-    }
-    return best * n.ds;
   }
 
   /** At a junction, choose the connected edge whose surface contains the point. */

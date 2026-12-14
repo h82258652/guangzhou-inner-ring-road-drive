@@ -9,7 +9,7 @@ import { ChunkedBuilder, MeshBuilder } from './MeshBuilder';
 import { buildingMaterial, CELL_H, CELL_W, ROOF_STYLE } from './Facades';
 import { envUniforms, roadMaterials } from './Materials';
 import { hash01, mulberry32 } from '../shared/math';
-import { BARRIER_WIDTH, type DeckIndex, GIRDER_DEPTH } from '../road/Clearance';
+import { BARRIER_WIDTH, type DeckIndex, GIRDER_DEPTH, TRAFFIC_HEADROOM } from '../road/Clearance';
 
 export class Terrain {
   constructor(
@@ -173,7 +173,7 @@ export function buildCity(city: CityFile, opts: { trees: boolean; infill: boolea
   group.add(buildGreen(city));
 
   /* ---- railway ---- */
-  group.add(buildRail(city));
+  group.add(buildRail(city, opts.decks));
 
   /* ---- trees ---- */
   const treeChunks = opts.trees ? buildTrees(city, terrain, opts.decks) : [];
@@ -245,26 +245,29 @@ function patchStreetNight(m: THREE.MeshStandardMaterial) {
 }
 
 /**
- * Splits a ribbon's centreline near the drivable decks and flags the pieces
- * lying on a drivable deck at about the same level (a street meeting the ring
- * at grade, an expressway joining at a terminal): those are not drawn, so the
- * two surfaces neither z-fight nor hide the lane markings.
+ * Split only near the drivable network. The edges of a wide visual road,
+ * its parapets and its underside can all foul a lane even if its centre misses.
  */
-function hiddenOnDecks(pts: [number, number, number][], half: number, tol: number, decks: DeckIndex) {
+function hiddenOnDecks(pts: [number, number, number][], half: number, elevated: boolean, decks: DeckIndex) {
   const out: [number, number, number][] = [pts[0]];
   const hidden: boolean[] = [];
+  const conflicts = (x: number, z: number, r: number, y0: number, y1: number) => {
+    const bottom = Math.min(y0, y1) - (elevated ? 1.6 : 0);
+    const top = Math.max(y0, y1) + (elevated ? 1.05 : 0.2);
+    return decks.at(x, z, r, BARRIER_WIDTH).some((h) => bottom < h.yMax + TRAFFIC_HEADROOM && top > h.yMin - GIRDER_DEPTH);
+  };
   for (let i = 1; i < pts.length; i++) {
     const a = pts[i - 1];
     const b = pts[i];
     const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-    const ym = (a[2] + b[2]) / 2;
-    const near = decks.at((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, len / 2 + half, 0).some((h) => Math.abs(h.y - ym) < tol + 4);
-    const k = near ? Math.max(1, Math.ceil(len / 6)) : 1;
+    const near = conflicts((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, len / 2 + half, a[2], b[2]);
+    const k = near ? Math.max(1, Math.ceil(len / 4)) : 1;
     for (let j = 1; j <= k; j++) {
       const at = (t: number): [number, number, number] => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
       const m = at((j - 0.5) / k);
-      hidden.push(near && decks.at(m[0], m[1], 0, 0.3).some((h) => Math.abs(h.y - m[2]) < tol));
-      out.push(at(j / k));
+      const next = at(j / k);
+      hidden.push(near && conflicts(m[0], m[1], half + len / (2 * k), out[out.length - 1][2], next[2]));
+      out.push(next);
     }
   }
   return { pts: out, hidden };
@@ -273,7 +276,7 @@ function hiddenOnDecks(pts: [number, number, number][], half: number, tol: numbe
 /** Flat ribbon for streets; elevated ones get a deck, low barriers and piers (kept off the drivable decks). */
 function ribbon(cb: ChunkedBuilder, pts0: [number, number, number][], width: number, lift: number, mat: string, elevated: boolean, piers: THREE.Matrix4[], decks?: DeckIndex) {
   const half = width / 2;
-  const split = decks ? hiddenOnDecks(pts0, half, elevated ? 3 : 1.5, decks) : null;
+  const split = decks ? hiddenOnDecks(pts0, half, elevated, decks) : null;
   const pts = split ? split.pts : pts0;
   const hidden = split ? split.hidden : [];
   const n = pts.length;
@@ -421,19 +424,22 @@ function buildGreen(city: CityFile): THREE.Object3D {
     geos.push(g);
   }
   const mesh = new THREE.Mesh(mergeSimple(geos), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }));
-  mesh.position.y = 0.03;
+  // Between the ground (-0.02) and at-grade roads, never over their markings.
+  mesh.position.y = -0.01;
   mesh.receiveShadow = true;
   mesh.name = 'green';
   return mesh;
 }
 
-function buildRail(city: CityFile): THREE.Object3D {
+function buildRail(city: CityFile, decks?: DeckIndex): THREE.Object3D {
   const b = new MeshBuilder();
   const ballast = new THREE.Color(0.42, 0.38, 0.34);
   const rail = new THREE.Color(0.25, 0.24, 0.24);
   for (const flat of city.rail) {
-    const pts: [number, number][] = [];
-    for (let k = 0; k < flat.length; k += 2) pts.push([dq(flat[k]), dq(flat[k + 1])]);
+    const line: [number, number, number][] = [];
+    for (let k = 0; k < flat.length; k += 2) line.push([dq(flat[k]), dq(flat[k + 1]), 0]);
+    const split = decks ? hiddenOnDecks(line, 1.6, false, decks) : null;
+    const pts = split?.pts ?? line;
     for (const [w, y, c] of [
       [3.2, 0.05, ballast],
       [0.12, 0.2, rail],
@@ -453,7 +459,7 @@ function buildRail(city: CityFile): THREE.Object3D {
           const [x, z] = pts[i];
           const L = b.vertex(x + nx * (off - w / 2), y, z + nz * (off - w / 2), 0, 1, 0, 0, 0, c);
           const R = b.vertex(x + nx * (off + w / 2), y, z + nz * (off + w / 2), 0, 1, 0, 0, 0, c);
-          if (pl >= 0) b.quad(pl, pr, R, L);
+          if (pl >= 0 && !split?.hidden[i - 1]) b.quad(pl, pr, R, L);
           pl = L;
           pr = R;
         }

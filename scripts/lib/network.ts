@@ -19,7 +19,7 @@ import {
   resampleUniform,
   signedAreaMap,
 } from '../../src/shared/polyline';
-import { clamp, smax, smoothstep, wrapAngle } from '../../src/shared/math';
+import { clamp, lerp, smax, smoothstep, wrapAngle } from '../../src/shared/math';
 import type { LineId } from '../../src/shared/types';
 
 export const SAMPLE_SPACING = 2.5;
@@ -27,10 +27,13 @@ export const LANE_WIDTH_MAIN = 3.5;
 export const LANE_WIDTH_RAMP = 3.6;
 export const SHOULDER_MAIN = 0.6;
 export const SHOULDER_RAMP = 0.7;
+export const GRADE_MAIN = 0.05;
+export const GRADE_RAMP = 0.08;
 /** lateral gap between lane edges at which the gore nose (barriers) begins */
 export const GORE_NOSE_GAP = 3.0;
 const TAPER_DIVERGE = 55;
 const TAPER_MERGE = 75;
+const LANE_TRANSITION = 90;
 const MAX_RAMP_LEN = 1600;
 const MAX_RADIAL_RUNOUT = 350;
 const LAYER_HEIGHT = [0, 9.5, 14.5, 19.5, 24.5];
@@ -84,7 +87,6 @@ export interface Edge {
   ol: number[];
   or: number[];
   yTarget: number[];
-  yWeight: number[];
   y: number[];
   layer: number[];
   struct: number[];
@@ -209,6 +211,12 @@ function addSurfaceLinks(ways: Map<number, Way>) {
       if (t.tunnel && t.tunnel !== 'no') continue;
       if (t.highway === 'pedestrian') continue;
       const pts = geomToXZ(w.geometry);
+      // At 先烈东路 the mapped link starts only 70 m before it crosses the
+      // exit. Include the approach lane so the climb can start at street level.
+      if (w.id === 440204560 && w.nodes.at(-1) === 1988616703) {
+        const approach = parseWays([{ ...w, tags: { ...t, highway: 'trunk_link', lanes: '1' } }]);
+        for (const [id, way] of approach.ways) ways.set(id, way);
+      }
       const ow = t.oneway === 'yes' || t.oneway === '1' ? 1 : t.oneway === '-1' ? -1 : 0;
       for (let i = 0; i + 1 < w.nodes.length; i++) {
         nodePos.set(w.nodes[i], pts[i]);
@@ -546,7 +554,6 @@ export function buildNetwork(): Network {
       ol: new Array(n).fill(-1),
       or: new Array(n).fill(-1),
       yTarget: new Array(n).fill(0),
-      yWeight: new Array(n).fill(1),
       y: new Array(n).fill(0),
       layer: new Array(n).fill(0),
       struct: new Array(n).fill(0),
@@ -701,11 +708,11 @@ export function buildNetwork(): Network {
   const net: Network = { edges, nodes, lines, ways, attachments: [] };
   assignAttributes(net);
   attachRamps(net);
-  computeBounds(net);
   for (let pass = 0; pass < 3; pass++) {
     if (!separateOverlappingRamps(net)) break;
     computeBounds(net);
   }
+  joinOpenSides(net);
   return net;
 }
 
@@ -721,6 +728,50 @@ function sharesNodeNear(a: Edge, ia: number, b: Edge, ib: number, dist: number) 
     if (da < dist && db < dist) return true;
   }
   return false;
+}
+
+/** A left-hand slip road needs room between the two carriageways. Move
+ * the opposing line outwards, not the slip road back into its parent. */
+function reserveMedian(net: Network) {
+  let moved = false;
+  for (const line of ['A', 'B'] as const) {
+    const ref = net.lines[line].edges.flatMap((id) => {
+      const e = net.edges[id];
+      return e.pts.slice(0, -1).map((_, i) => ({ e, i }));
+    });
+    const tr = { ref, pts: ref.map(({ e, i }) => e.pts[i]) };
+    const push: V2[] = ref.map(() => [0, 0]);
+    for (const { through, branch, side, diverge } of net.attachments) {
+      if (side !== -1 || !through.line || through.line === line) continue;
+      let hint = -1;
+      for (let k = 0; k < branch.pts.length && k * branch.ds < 320; k++) {
+        const i = diverge ? k : branch.pts.length - 1 - k;
+        const p = projectOnTrack(tr, branch.pts[i], hint);
+        hint = p.i;
+        const { e, i: j } = p.ref;
+        if (p.lateral > -4 || branch.layer[i] !== e.layer[j]) continue;
+        const amount = -e.bl[j] - branch.bl[i] + 1.4 + p.lateral;
+        if (amount <= 0) continue;
+        const [nx, nz] = trackNormal(tr, p.k);
+        const a = branch.pts[Math.max(0, i - 1)];
+        const b = branch.pts[Math.min(branch.pts.length - 1, i + 1)];
+        if ((b[0] - a[0]) * nz - (b[1] - a[1]) * nx > -0.95 * dist2(a, b)) continue;
+        if (amount > Math.hypot(...push[p.k])) push[p.k] = [nx * amount, nz * amount];
+      }
+    }
+    if (!push.some(([x, z]) => x || z)) continue;
+    moved = true;
+    const offset = gaussianSmooth(push, 6, true);
+    ref.forEach(({ e, i }, k) => {
+      e.pts[i][0] += offset[k][0] * 1.4;
+      e.pts[i][1] += offset[k][1] * 1.4;
+    });
+    for (const id of net.lines[line].edges) {
+      const e = net.edges[id];
+      e.pts[e.pts.length - 1] = nextThrough(net, e)!.pts[0];
+    }
+  }
+  return moved;
 }
 
 /**
@@ -759,7 +810,7 @@ function separateOverlappingRamps(net: Network): boolean {
             const d = Math.hypot(p[0] - qp[0], p[1] - qp[1]);
             const hr = halfDeck(r, i);
             const hq = halfDeck(q, j);
-            const need = hr + hq - 0.3;
+            const need = hr + hq + 0.35;
             if (d >= need || d < 0.35 * Math.min(hr, hq)) continue;
             const share = q.kind === 'ramp' && q.coupleEdge[j] < 0 ? 0.5 : 1;
             const amt = (need - d) * share;
@@ -780,11 +831,16 @@ function separateOverlappingRamps(net: Network): boolean {
     const f = Math.min(peak(sm) > 1e-6 ? peak(push) / peak(sm) : 1, 2.5);
     const n = r.pts.length;
     const distFixed = new Array(n).fill(1e9);
-    for (let i = 0; i < n; i++) if (r.coupleEdge[i] >= 0 || r.ol[i] >= 0 || r.or[i] >= 0 || onSurfaceLink(r, i)) distFixed[i] = 0;
+    for (let i = 0; i < n; i++) {
+      if (net.edges[r.coupleEdge[i]]?.kind === 'main') distFixed[i] = 0;
+      else if (r.coupleEdge[i] >= 0 || r.ol[i] >= 0 || r.or[i] >= 0 || onSurfaceLink(r, i)) distFixed[i] = 65 / r.ds;
+    }
     for (let i = 1; i < n; i++) distFixed[i] = Math.min(distFixed[i], distFixed[i - 1] + 1);
     for (let i = n - 2; i >= 0; i--) distFixed[i] = Math.min(distFixed[i], distFixed[i + 1] + 1);
     for (let i = 0; i < n; i++) {
-      const w = smoothstep(0, 12, distFixed[i]) * f;
+      // Protect the run-out too: a lateral push into the through deck just
+      // past the nose leaves too little distance for the decks to separate.
+      const w = smoothstep(65, 95, distFixed[i] * r.ds) * f;
       if (w <= 0) continue;
       r.pts[i] = [r.pts[i][0] + sm[i][0] * w, r.pts[i][1] + sm[i][1] * w];
     }
@@ -867,19 +923,29 @@ function assignAttributes(net: Network) {
       const layer = bridge ? clamp(Math.round(numTag(w.tags, 'layer') ?? 1), 1, 4) : 0;
       e.layer[i] = layer;
       e.yTarget[i] = LAYER_HEIGHT[layer];
-      e.yWeight[i] = bridge ? 0.5 : 1.0;
       e.struct[i] = bridge ? 1 : 0;
       target.push(wayLanes(w, e.kind));
       const ms = numTag(w.tags, 'maxspeed');
       e.speed[i] = ms && ms >= 20 && ms <= 100 ? ms : e.kind === 'main' ? 60 : 40;
       e.names[i] = w.name && !RING_NAMES.has(w.name) ? w.name : '';
     }
-    const maxStep = e.ds / 90;
+    const maxStep = e.ds / LANE_TRANSITION;
     const fwd = target.slice();
     for (let i = 1; i < n; i++) fwd[i] = clamp(fwd[i], fwd[i - 1] - maxStep, fwd[i - 1] + maxStep);
     const bwd = target.slice();
     for (let i = n - 2; i >= 0; i--) bwd[i] = clamp(bwd[i], bwd[i + 1] - maxStep, bwd[i + 1] + maxStep);
     for (let i = 0; i < n; i++) e.lanes[i] = (fwd[i] + bwd[i]) / 2;
+  }
+  // A lane drop at a graph split (六二三路) needs the same taper as one
+  // inside an edge. Otherwise the next barrier starts in the previous lane.
+  for (const e of net.edges) {
+    if (e.kind !== 'main') continue;
+    const prev = prevThrough(net, e)!;
+    const width = prev.lanes[prev.lanes.length - 1];
+    for (let i = 0; i < e.lanes.length; i++) {
+      const change = (i * e.ds) / LANE_TRANSITION;
+      e.lanes[i] = clamp(e.lanes[i], width - change, width + change);
+    }
   }
 }
 
@@ -935,7 +1001,7 @@ function projectOnTrack(tr: Track, q: V2, hint: number, window = 40) {
   return { ...r, k, ref: tr.ref[k] };
 }
 
-function trackNormal(tr: Track, k: number): V2 {
+function trackNormal(tr: Pick<Track, 'pts'>, k: number): V2 {
   const a = tr.pts[Math.max(0, k - 1)];
   const b = tr.pts[Math.min(tr.pts.length - 1, k + 1)];
   const dx = b[0] - a[0];
@@ -983,7 +1049,9 @@ function attachRamps(net: Network) {
           atts.push({ through, branch: br, diverge, side, mode: 'split', wBranch: wt / (wl + wt), wThrough: wl / (wl + wt) });
         } else {
           atts.push({ through, branch: br, diverge, side, mode: 'branch', wBranch: 1, wThrough: 0 });
-          const taper = diverge ? TAPER_DIVERGE : TAPER_MERGE;
+          // A short link between two junctions still needs a full-width lane
+          // at its other end, even when it is shorter than a normal taper.
+          const taper = Math.min(diverge ? TAPER_DIVERGE : TAPER_MERGE, br.length / 2);
           const n = br.lanes.length;
           for (let i = 0; i < n; i++) {
             const u = diverge ? i * br.ds : (n - 1 - i) * br.ds;
@@ -996,8 +1064,15 @@ function attachRamps(net: Network) {
     }
   }
   atts.sort((a, b) => (a.through.kind === 'main' ? 0 : 1) - (b.through.kind === 'main' ? 0 : 1));
-  for (const at of atts) applyAttachment(net, at);
   net.attachments = atts;
+  const original = E.filter((e) => e.kind === 'ramp').map((e) => ({ e, pts: e.pts.slice() }));
+  for (const at of atts) applyAttachment(net, at);
+  computeBounds(net);
+  if (reserveMedian(net)) {
+    for (const { e, pts } of original) e.pts = pts;
+    for (const at of atts) applyAttachment(net, at);
+    computeBounds(net);
+  }
 }
 
 function sideOf(tr: Track, br: Edge, diverge: boolean): number {
@@ -1021,23 +1096,46 @@ function applyAttachment(net: Network, at: Attachment) {
   const { through: T, branch: B, diverge, side } = at;
   const tr = localTrack(net, T, diverge);
   const n = B.pts.length;
+  // A long parallel run may cross back under the through road. Close the
+  // gore early enough to gain a storey of height before that crossing.
+  let crossing = Infinity;
   let hint = diverge ? 0 : tr.pts.length - 1;
+  for (let k = 0; k < n && k * B.ds < 500; k++) {
+    const pr = projectOnTrack(tr, B.pts[diverge ? k : n - 1 - k], hint);
+    hint = pr.i;
+    if (k * B.ds > 60 && side * pr.lateral < 0) {
+      crossing = k * B.ds;
+      break;
+    }
+  }
+  // Preserve long exits (including ones across the loop seam) unless the
+  // change in elevation or the next street connection needs the distance.
+  const surface = B.srcWay.findIndex((w) => isSurfaceLink(B.chain[w].way.id));
+  const last = surface < 0 ? n - 1 : surface;
+  const descent = Math.abs(B.yTarget[0] - B.yTarget[last]) / GRADE_RAMP;
+  const run = T.kind !== 'main' ? 120 : diverge ? clamp(last * B.ds - descent, 90, 320) : clamp(B.length - 110, 90, 180);
+  const nose = Math.min(run, Math.max(65, crossing - 105));
+  const end = net.nodes.get(diverge ? B.toNode : B.fromNode)!;
+  const parallelEnd = B.length < 500 && !(diverge ? end.out : end.in).length;
+  const release = Math.min(crossing - 20, parallelEnd ? Infinity : nose + 170);
+  hint = diverge ? 0 : tr.pts.length - 1;
   let separated = 0;
   const corrB: (V2 | undefined)[] = [];
   const corrT = new Map<Edge, Map<number, V2>>();
   for (let k = 0; k < n; k++) {
     const u = k * B.ds;
-    if (u > 320) break;
+    if (u > 500) break;
     const i = diverge ? k : n - 1 - k;
     const pr = projectOnTrack(tr, B.pts[i], hint);
     hint = pr.i;
     const { e: te, i: ti } = pr.ref;
     const halfT = (te.lanes[ti] * te.laneWidth) / 2;
     const halfB = (B.lanes[i] * B.laneWidth) / 2;
-    const need = halfT + halfB;
+    const need = halfT + halfB + (GORE_NOSE_GAP + 0.3) * smoothstep(Math.max(10, nose - 70), nose, u);
     const sep = side * pr.lateral;
-    // fade out towards the end of the corrected run (no step where it stops)
-    const extra = (smax(sep, need, 2.5) - sep) * (1 - smoothstep(240, 320, u));
+    const fade = Number.isFinite(release) ? 1 - smoothstep(Math.min(release - 20, Math.max(nose, release - 75)), release, u) : 1;
+    if (fade === 0) break;
+    const extra = (smax(sep, need, 2.5) - sep) * fade;
     const nrm = trackNormal(tr, pr.k);
     corrB[i] = [nrm[0] * side * extra * at.wBranch, nrm[1] * side * extra * at.wBranch];
     if (at.wThrough > 0) {
@@ -1052,6 +1150,45 @@ function applyAttachment(net: Network, at: Attachment) {
     if (c) B.pts[i] = [B.pts[i][0] + c[0], B.pts[i][1] + c[1]];
   }
   for (const [te, m] of corrT) for (const [i, c] of m) te.pts[i] = [te.pts[i][0] + c[0], te.pts[i][1] + c[1]];
+}
+
+/** On curves, splitting the gap halfway from both centrelines can leave
+ * daylight between the ribbons. Match the actual facing edge at the seam. */
+function joinOpenSides(net: Network) {
+  // localTrack represents a shared endpoint only once. Carry an opening
+  // across the duplicate sample at the next edge, including the loop seam.
+  for (const e of net.edges) {
+    if (e.kind !== 'main') continue;
+    const next = nextThrough(net, e)!;
+    const last = e.pts.length - 1;
+    if (e.ol[last] >= 0 && next.ol[1] === e.ol[last]) {
+      next.ol[0] = e.ol[last];
+      next.bl[0] = e.bl[last];
+    }
+    if (e.or[last] >= 0 && next.or[1] === e.or[last]) {
+      next.or[0] = e.or[last];
+      next.br[0] = e.br[last];
+    }
+  }
+  for (const e of net.edges) {
+    for (const side of [-1, 1]) {
+      const open = side < 0 ? e.ol : e.or;
+      const bound = side < 0 ? e.bl : e.br;
+      for (let i = 0; i < open.length; i++) {
+        if (open[i] < 0) continue;
+        const other = net.edges[open[i]];
+        const [nx, nz] = trackNormal(e, i);
+        const p = nearestOnPolyline(other.pts, [e.pts[i][0] + nx * bound[i], e.pts[i][1] + nz * bound[i]]);
+        const u = p.i + p.t;
+        if (u <= 0 || u >= other.pts.length - 1 || (side < 0 ? other.or : other.ol)[Math.round(u)] !== e.id) continue;
+        const facing = side < 0 ? other.br : other.bl;
+        const gap = side * (lerp(facing[p.i], facing[p.i + 1], p.t) - p.lateral);
+        const [tx, tz] = unit(other.pts[p.i], other.pts[p.i + 1]);
+        const alignment = nz * tx - nx * tz;
+        if (gap > 0.03 && alignment > 0.5) bound[i] += side * (gap / alignment + 0.015);
+      }
+    }
+  }
 }
 
 /** Drivable bounds, open sides (gore zones) and elevation couplings. */

@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { Autopilot, loadNetwork } from './helpers';
 import { VehicleDynamics, SEDAN } from '../src/vehicle/Dynamics';
 import { type Edge, newProjection } from '../src/road/Network';
+import { Player } from '../src/vehicle/Player';
+import { resolveContacts } from '../src/vehicle/Contacts';
+import { Traffic } from '../src/traffic/Traffic';
 import type { LineId } from '../src/shared/types';
 import { defaultSettings } from '../src/core/Settings';
 import { Session, type SessionEvent } from '../src/game/Session';
@@ -37,6 +40,73 @@ describe('vehicle dynamics', () => {
     expect(Number.isFinite(d.x)).toBe(true);
     expect(Math.abs(d.r)).toBeLessThan(2);
     expect(Math.abs(d.vy)).toBeLessThan(5);
+  });
+});
+
+describe('vehicle clearance', () => {
+  const { edge, s } = net.atLineS('A', 15380);
+  const sedan = () => new Player(net, SEDAN, 'sedan', 0xffffff, edge, s, { visual: false });
+
+  it('stops head-on cars on their original sides even when they swap places in one frame', () => {
+    const a = sedan();
+    const b = sedan();
+    a.placeAt(edge, s - 3, 0, 60);
+    b.placeAt(edge, s + 3, 0, 60);
+    b.dyn.psi += Math.PI;
+    for (let i = 0; i < 12; i++) {
+      for (const car of [a, b]) car.step(DT, { throttle: 0, brake: 0, steer: 0, handbrake: false });
+    }
+    expect(a.tracker.s).toBeGreaterThan(b.tracker.s + a.halfLength + b.halfLength);
+    const hits = resolveContacts([a, b], []);
+    expect(hits).toHaveLength(1);
+    expect(hits[0].impact).toBeGreaterThan(100);
+    expect(b.tracker.s - a.tracker.s).toBeCloseTo(a.halfLength + b.halfLength, 2);
+    // A reset is a teleport, not a trip through every intervening car.
+    a.placeAt(edge, s + 15, 0, 0);
+    expect(resolveContacts([a, b], [])).toHaveLength(0);
+    expect(a.tracker.s).toBeCloseTo(s + 15);
+  });
+
+  it('resolves a fast rear-end contact behind the traffic car before rendering', () => {
+    const traffic = new Traffic(net, { render: false });
+    traffic.populate('A', 15380);
+    const stopped = traffic.cars.find((c) => c.edge === edge && c.s > 50 && Math.abs(c.d) < 1)!;
+    stopped.v = 0;
+    const car = sedan();
+    car.placeAt(edge, stopped.s - 6, stopped.d, 75);
+    for (let i = 0; i < 12; i++) car.step(DT, { throttle: 0, brake: 0, steer: 0, handbrake: false });
+    expect(resolveContacts([car], [stopped])).toHaveLength(1);
+    expect(stopped.s - car.tracker.s).toBeCloseTo(stopped.len / 2 + car.halfLength, 1);
+    const p = edge.project(car.dyn.x, car.dyn.z, car.tracker.s, newProjection());
+    expect(car.tracker.s).toBeCloseTo(p.s, 3);
+  });
+
+  it('moves the other car instead of pushing a pinched player through the barrier', () => {
+    const traffic = new Traffic(net, { render: false });
+    traffic.populate('A', 15380);
+    const other = traffic.cars.find((c) => c.edge === edge && c.s > 20 && c.d > 3)!;
+    const car = sedan();
+    car.placeAt(edge, other.s, edge.brAt(other.s) - car.halfWidth, 0);
+    resolveContacts([car], [other]);
+    expect(car.tracker.d + car.halfWidth).toBeLessThanOrEqual(edge.brAt(car.tracker.s) + 0.001);
+    expect(car.tracker.d - other.d).toBeGreaterThanOrEqual(car.halfWidth + other.width / 2 - 0.003);
+  });
+
+  it('clears the outside barrier with the front corner on a tight ramp bend', () => {
+    const e = net.edges[net.exits.find((x) => x.code === 'A12')!.edge];
+    const car = sedan();
+    car.placeAt(e, 3665, e.brAt(3665) - car.halfWidth, 0);
+    const { x, z, psi } = car.dyn;
+    const nose = (x: number, z: number) => e.project(
+      x + Math.cos(psi) * car.halfLength - Math.sin(psi) * car.halfWidth,
+      z + Math.sin(psi) * car.halfLength + Math.cos(psi) * car.halfWidth,
+      3665, newProjection(),
+    );
+    const before = nose(x, z);
+    expect(before.d).toBeGreaterThan(e.brAt(before.s) + 0.1);
+    car.constrainToRoad();
+    const after = nose(car.dyn.x, car.dyn.z);
+    expect(after.d).toBeLessThanOrEqual(e.brAt(after.s) + 0.003);
   });
 });
 

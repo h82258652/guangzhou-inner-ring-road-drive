@@ -9,14 +9,13 @@ import * as THREE from 'three';
 import { ChunkedBuilder, MeshBuilder } from '../world/MeshBuilder';
 import { roadMaterials } from '../world/Materials';
 import { type Edge, type RoadNetwork, newFrame, type RoadFrame } from './Network';
-import { BARRIER_WIDTH, DeckIndex, GIRDER_DEPTH, TRAFFIC_HEADROOM } from './Clearance';
+import { BARRIER_WIDTH, DeckIndex, GIRDER_DEPTH, LAMP_SPACING, TRAFFIC_HEADROOM } from './Clearance';
 
 const WHITE = new THREE.Color(0.92, 0.92, 0.9);
 // linear-space road paint yellow (≈ sRGB #EDB627)
 const YELLOW = new THREE.Color(0.84, 0.47, 0.02);
 const DARK = new THREE.Color(0.25, 0.25, 0.26);
 
-const LAMP_SPACING = 36;
 const PIER_SPACING = 30;
 const JOINT_SPACING = 96;
 
@@ -52,16 +51,15 @@ export function buildRoads(net: RoadNetwork, decks: DeckIndex = new DeckIndex(ne
   const lampPositions: THREE.Vector3[] = [];
   const cushions: THREE.Matrix4[] = [];
 
-  occluder = makeOccluder(net);
   for (const e of net.edges) {
     const lampD = e.kind === 'main' ? 'right' : 'right';
     buildSurface(e, cb, f, lampD);
     buildMarkings(e, cb, f, f2);
-    buildBarriers(e, cb, f);
+    buildBarriers(e, cb, f, decks);
     buildStructure(e, cb, f);
     buildPiers(e, decks, piers, caps);
     buildLamps(e, decks, lampPoles, lampHeads, lampPositions);
-    buildCushions(e, cushions, f);
+    buildCushions(e, decks, cushions, f);
   }
   const pavement = buildRoadText(net, cb, f);
 
@@ -84,23 +82,24 @@ export function buildRoads(net: RoadNetwork, decks: DeckIndex = new DeckIndex(ne
   // instanced elements
   const pierGeo = new THREE.CylinderGeometry(0.85, 0.95, 1, 12, 1);
   pierGeo.translate(0, 0.5, 0);
-  group.add(instanced(pierGeo, mats.girder, piers, true));
+  group.add(instanced('pier', pierGeo, mats.girder, piers, true));
   const capGeo = new THREE.BoxGeometry(1, 1, 1);
   capGeo.translate(0, -0.5, 0);
-  group.add(instanced(capGeo, mats.girder, caps, true));
+  group.add(instanced('cap', capGeo, mats.girder, caps, true));
   const poleGeo = lampPoleGeometry();
-  group.add(instanced(poleGeo, mats.metal, lampPoles, false));
+  group.add(instanced('lamp', poleGeo, mats.metal, lampPoles, false));
   const headGeo = new THREE.BoxGeometry(0.75, 0.16, 0.36);
-  const heads = instanced(headGeo, mats.lampHead, lampHeads, false);
+  const heads = instanced('lampHead', headGeo, mats.lampHead, lampHeads, false);
   group.add(heads);
   const cushionGeo = new THREE.CylinderGeometry(0.42, 0.42, 1.0, 12);
   cushionGeo.translate(0, 0.5, 0);
-  group.add(instanced(cushionGeo, mats.cushion, cushions, false));
+  group.add(instanced('cushion', cushionGeo, mats.cushion, cushions, false));
   return { group, lampHeads: heads, lampPositions, pavement };
 }
 
-function instanced(geo: THREE.BufferGeometry, mat: THREE.Material, list: THREE.Matrix4[], shadow: boolean) {
+function instanced(name: string, geo: THREE.BufferGeometry, mat: THREE.Material, list: THREE.Matrix4[], shadow: boolean) {
   const m = new THREE.InstancedMesh(geo, mat, Math.max(1, list.length));
+  m.name = name;
   list.forEach((mx, i) => m.setMatrixAt(i, mx));
   m.count = list.length;
   m.castShadow = shadow;
@@ -150,46 +149,6 @@ export function mergeGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeome
 }
 
 /* ---------------- helpers ---------------- */
-
-/**
- * Where OSM geometry makes two decks on the same level overlap slightly, a
- * barrier would cut through the neighbouring roadway; such barrier pieces are
- * suppressed.
- */
-let occluder: (e: Edge, x: number, z: number, y: number) => boolean = () => false;
-
-function makeOccluder(net: RoadNetwork) {
-  const cell = 10;
-  const grid = new Map<number, [Edge, number][]>();
-  const key = (cx: number, cz: number) => (cx + 5000) * 10000 + (cz + 5000);
-  for (const e of net.edges) {
-    for (let i = 0; i < e.n; i++) {
-      const k = key(Math.floor(e.x[i] / cell), Math.floor(e.z[i] / cell));
-      let a = grid.get(k);
-      if (!a) grid.set(k, (a = []));
-      a.push([e, i]);
-    }
-  }
-  return (e: Edge, x: number, z: number, y: number) => {
-    const cx = Math.floor(x / cell);
-    const cz = Math.floor(z / cell);
-    for (let dx = -1; dx <= 1; dx++)
-      for (let dz = -1; dz <= 1; dz++) {
-        const a = grid.get(key(cx + dx, cz + dz));
-        if (!a) continue;
-        for (const [o, i] of a) {
-          if (o === e || Math.abs(o.y[i] - y) > 1.2) continue;
-          const rx = x - o.x[i];
-          const rz = z - o.z[i];
-          const along = rx * o.tx[i] + rz * o.tz[i];
-          if (Math.abs(along) > o.ds * 0.6) continue;
-          const d = -rx * o.tz[i] + rz * o.tx[i];
-          if (d > o.bl[i] + 0.3 && d < o.br[i] - 0.3) return true;
-        }
-      }
-    return false;
-  };
-}
 
 function lampLateral(e: Edge, i: number): number {
   // lamps stand on the right barrier; on open sides they are absent
@@ -488,7 +447,7 @@ function buildRoadText(net: RoadNetwork, cb: ChunkedBuilder, f: RoadFrame) {
 }
 
 /** Barriers along non-open sides; planters / noise walls on top for viaducts. */
-function buildBarriers(e: Edge, cb: ChunkedBuilder, f: RoadFrame) {
+function buildBarriers(e: Edge, cb: ChunkedBuilder, f: RoadFrame, decks: DeckIndex) {
   for (const side of [-1, 1]) {
     const open = side < 0 ? e.ol : e.or;
     const bound = side < 0 ? e.bl : e.br;
@@ -497,8 +456,11 @@ function buildBarriers(e: Edge, cb: ChunkedBuilder, f: RoadFrame) {
     const want = new Uint8Array(e.n);
     for (let i = 0; i < e.n; i++) {
       if (open[i] >= 0) continue;
-      e.frame(i * e.ds, bound[i] + side * 0.25, f);
-      want[i] = occluder(e, f.x, f.z, e.y[i]) ? 0 : 1;
+      // Check out to the planter overhang without cutting a gap where the
+      // same carriageway continues on the next edge.
+      e.frame(i * e.ds, bound[i] + side * 0.36, f);
+      const blocked = decks.at(f.x, f.z, 0.28).some((h) => h.edge !== e && !(e.line && h.edge.line === e.line) && Math.abs(h.y - f.y) < 1.5);
+      want[i] = blocked ? 0 : 1;
     }
     let i = 0;
     while (i < e.n - 1) {
@@ -756,11 +718,27 @@ export function pierSpots(e: Edge, decks: DeckIndex): { columns: PierPart[]; cap
     const at = (d: number) => [f.x + f.nx * d, f.z + f.nz * d] as const;
     // decks at this level are carried by the pier; anything lower must be kept clear of
     const lower = (d: number, r: number, margin: number) =>
-      decks.at(...at(d), r, margin).filter((h) => h.edge !== e && h.y < y - 1.2 && h.y - GIRDER_DEPTH < topY && h.y + TRAFFIC_HEADROOM > groundY);
+      decks.at(...at(d), r, margin).filter((h) => h.y < y - 1.2 && h.y - GIRDER_DEPTH < topY && h.y + TRAFFIC_HEADROOM > groundY);
+    // Cover the whole box with overlapping discs, including both end corners.
+    // A cap can overhang another lane even when its column is clear.
+    const capFits = (d: number, across: number, along: number, bottom: number, top: number) => {
+      const count = Math.ceil(across);
+      const radius = Math.hypot(along / 2, across / count / 2);
+      for (let k = 0; k < count; k++) {
+        const offset = d + across * ((k + 0.5) / count - 0.5);
+        if (decks.at(...at(offset), radius).some((h) => h.yMin < top + 0.05 && h.yMax + TRAFFIC_HEADROOM + 0.02 > bottom)) return false;
+      }
+      return true;
+    };
     if (!lower(mid, R, BARRIER_WIDTH).length) {
+      let across = Math.max(3, width * 0.75);
+      if (!capFits(mid, across, 1.8, topY - 1.25, topY)) {
+        across = 3;
+        if (!capFits(mid, across, 1.8, topY - 1.25, topY)) return false;
+      }
       const [x, z] = at(mid);
       columns.push({ x, z, y0: groundY, y1: topY - 1.2, heading });
-      caps.push({ x, z, y0: topY - 1.25, y1: topY, heading, along: 1.8, across: Math.max(3, width * 0.75) });
+      caps.push({ x, z, y0: topY - 1.25, y1: topY, heading, along: 1.8, across });
       return true;
     }
     // portal: find the decks crossing underneath and stand the columns just outside them
@@ -771,6 +749,7 @@ export function pierSpots(e: Edge, decks: DeckIndex): { columns: PierPart[]; cap
     while (blocked(hi) && hi - mid < 20) hi += 0.25;
     if (hi - lo > 34 || blocked(lo) || blocked(hi)) return false;
     for (const d of [lo, hi]) if (lower(d, R, BARRIER_WIDTH).length) return false;
+    if (!capFits((lo + hi) / 2, hi - lo + 2.2, 1.6, topY, topY + 1.45)) return false;
     for (const d of [lo, hi]) {
       const [x, z] = at(d);
       columns.push({ x, z, y0: groundY, y1: topY, heading });
@@ -825,16 +804,17 @@ export const LAMP_HEIGHT = 10.75;
 export function lampSpots(e: Edge, decks: DeckIndex): LampSpot[] {
   const f = newFrame();
   const out: LampSpot[] = [];
-  for (let s = 18; s < e.length; s += LAMP_SPACING) {
+  for (let s = LAMP_SPACING / 2; s < e.length; s += LAMP_SPACING) {
     const i = e.idx(s);
     if (e.or[i] >= 0) continue;
-    e.frame(s, e.br[i] + 0.35, f);
-    const y = e.y[i] + 1.05;
+    e.frame(s, e.brAt(s) + 0.25, f);
+    const y = f.y + 1.05;
     // the pole stands on the barrier and the arm reaches 2.6 m over the road: under a deck above
     // (double-deck sections) or next to another roadway there is no room for it
     if (!decks.clear(f.x, f.z, 0.16, y, y + 11, [e])) continue;
     const hx = f.x - f.nx * 2.6;
     const hz = f.z - f.nz * 2.6;
+    if (!decks.clear((f.x + hx) / 2, (f.z + hz) / 2, 1.35, y + 10.2, y + 10.9, [e])) continue;
     if (!decks.clear(hx, hz, 0.5, y + 9.8, y + 11.3, [e])) continue;
     out.push({ x: f.x, z: f.z, y, hx, hz, heading: Math.atan2(f.tz, f.tx) });
   }
@@ -856,7 +836,7 @@ function buildLamps(e: Edge, decks: DeckIndex, poles: THREE.Matrix4[], heads: TH
   }
 }
 
-function buildCushions(e: Edge, cushions: THREE.Matrix4[], f: RoadFrame) {
+function buildCushions(e: Edge, decks: DeckIndex, cushions: THREE.Matrix4[], f: RoadFrame) {
   // crash cushions where an open side closes (gore nose); drawn on main/through edges
   const m = new THREE.Matrix4();
   for (const side of [-1, 1]) {
@@ -869,6 +849,7 @@ function buildCushions(e: Edge, cushions: THREE.Matrix4[], f: RoadFrame) {
       const s = i * e.ds;
       const b = side < 0 ? e.bl[i] : e.br[i];
       e.frame(s, b + side * 0.7, f);
+      if (!decks.clear(f.x, f.z, 0.45, f.y, f.y + 1, [e])) continue;
       m.makeTranslation(f.x, e.y[i], f.z);
       cushions.push(m.clone());
     }

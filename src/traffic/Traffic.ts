@@ -11,6 +11,8 @@ import { buildVehicleGeometry, PAINT_COLORS, plateAtlas, TAXI_COLOR, VEHICLES, t
 import { lightsMaterial, shellMaterial, VehicleInstances } from '../vehicle/InstancedVehicles';
 import { clamp, mulberry32 } from '../shared/math';
 import type { ExitFile, LineId } from '../shared/types';
+import { roadBounds } from '../vehicle/RoadTracker';
+import { obbOverlap, trafficBox } from '../vehicle/Collision';
 
 export type Density = 'none' | 'sparse' | 'normal' | 'rush';
 
@@ -41,6 +43,7 @@ const CONNECTOR_LEN = 1500;
 
 export interface Car {
   id: number;
+  contactStart: { x: number; z: number };
   kindIdx: number;
   edge: Edge;
   s: number;
@@ -55,6 +58,7 @@ export interface Car {
   s0: number;
   len: number;
   width: number;
+  height: number;
   exit: ExitFile | null;
   lcTimer: number;
   color: THREE.Color;
@@ -82,6 +86,8 @@ export interface Car {
   meet: EntranceChain | null;
   /** in the acceleration lane, letting the player catch up before merging */
   waitForPlayer: boolean;
+  /** A gap was accepted. A taper shrinking past dTarget is not permission to merge. */
+  merging: boolean;
   /** race mode: seconds until the car next checks for a racer to make way for */
   yieldT: number;
 }
@@ -107,6 +113,17 @@ export interface PlayerProxy {
   x: number;
   z: number;
   heading: number;
+}
+
+const lateralSpeed = (car: Car) => Math.min(1.1, 0.3 + car.v * 0.12);
+// Leave roughly one lane-change interval to find a gap and move across.
+const mergeLead = (speed: number) => clamp(3 * speed, 25, 150);
+
+/** Once committed to a lane change, reserve the strip to the target too. */
+function occupies(o: Car | PlayerProxy, d: number, half: number) {
+  const target = 'dTarget' in o ? o.dTarget : o.d;
+  const gap = half + o.width / 2 + 0.2;
+  return d >= Math.min(o.d, target) - gap && d <= Math.max(o.d, target) + gap;
 }
 
 export class Traffic {
@@ -136,9 +153,6 @@ export class Traffic {
   night = 0;
   enabled = true;
   private plateRows = 8;
-  /** body length / width per vehicle kind */
-  private dims = KINDS.map(({ kind }) => ({ len: VEHICLES[kind].length, width: VEHICLES[kind].width }));
-
   /**
    * Ramp edges that end in an acceleration lane: sample index where the trailing
    * open (merge) zone towards a main line begins, and the arc length where the
@@ -226,12 +240,13 @@ export class Traffic {
   private makeCar(edge: Edge, s: number, lane: number, v: number): Car {
     const kindIdx = this.pickKind();
     const kind = KINDS[kindIdx].kind;
-    const m = this.dims[kindIdx];
+    const m = VEHICLES[kind];
     const color = new THREE.Color(kind === 'taxi' ? TAXI_COLOR : kind === 'bus' ? 0x2e9a5a : PAINT_COLORS[Math.floor(this.rnd() * PAINT_COLORS.length)]);
     const rush = this.density === 'rush';
     const d = edge.laneCenter(s, lane);
     const car: Car = {
       id: this.nextId++,
+      contactStart: { x: 0, z: 0 },
       kindIdx,
       edge,
       s,
@@ -244,8 +259,9 @@ export class Traffic {
       amax: kind === 'bus' ? 0.9 : 1.2 + this.rnd() * 0.8,
       bcomf: 2.0 + this.rnd() * 0.8,
       s0: 2 + this.rnd() * 1.2,
-      len: m.len,
+      len: m.length,
       width: m.width,
+      height: m.height,
       exit: null,
       lcTimer: this.rnd() * 3,
       color,
@@ -266,11 +282,25 @@ export class Traffic {
       rolled: null,
       meet: null,
       waitForPlayer: false,
+      merging: false,
       yieldT: 0,
     };
     this.planExit(car);
     this.pose(car);
+    car.contactStart.x = car.x;
+    car.contactStart.z = car.z;
     return car;
+  }
+
+  /** Check world space after lane clamping and spawn jitter, including adjacent edges. */
+  private insert(car: Car) {
+    const box = trafficBox(car);
+    for (const other of this.cars) {
+      if (Math.abs(car.x - other.x) > 13 || Math.abs(car.z - other.z) > 13 || Math.abs(car.y - other.y) > 3) continue;
+      if (obbOverlap(box, trafficBox(other))) return false;
+    }
+    this.cars.push(car);
+    return true;
   }
 
   /** Decide (once per exit) whether the car leaves at the next exit of its line. */
@@ -297,11 +327,17 @@ export class Traffic {
   /** World pose from (edge, s, d). */
   private pose(car: Car) {
     const fr = car.edge.frame(car.s, car.d, this.f);
-    car.x = fr.x;
-    car.y = car.edge.yAt(car.s);
-    car.z = fr.z;
-    const latV = clamp(car.dTarget - car.d, -1.1, 1.1);
+    const rate = lateralSpeed(car);
+    const latV = clamp(car.dTarget - car.d, -rate, rate);
     car.heading = Math.atan2(fr.tz, fr.tx) + Math.atan2(latV, Math.max(car.v, 3)) * 0.8;
+    const { left, right } = roadBounds(car.edge, car.s, car.d, {
+      x: fr.x, z: fr.z, heading: car.heading, halfLength: car.len / 2, halfWidth: car.width / 2,
+    });
+    const shift = clamp(car.d, left, right) - car.d;
+    car.d += shift;
+    car.x = fr.x + shift * fr.nx;
+    car.y = fr.y;
+    car.z = fr.z + shift * fr.nz;
   }
 
   /**
@@ -354,7 +390,7 @@ export class Traffic {
         const l2 = this.net.atLineS(line, ss);
         const lim = l2.edge.speedAt(l2.s) / 3.6;
         const v = this.density === 'rush' ? lim * (0.25 + this.rnd() * 0.4) : lim * (0.85 + this.rnd() * 0.15);
-        this.cars.push(this.makeCar(l2.edge, l2.s, lane, v));
+        if (Math.abs(ss - avoid) >= 15) this.insert(this.makeCar(l2.edge, l2.s, lane, v));
       }
     }
   }
@@ -366,7 +402,18 @@ export class Traffic {
       if (!a) this.buckets.set(o.edge.id, (a = []));
       a.push(o);
     };
-    for (const c of this.cars) if (c.alive) add(c);
+    for (const c of this.cars) {
+      if (!c.alive) continue;
+      add(c);
+      // A committed merge straddles two edges. Main-line traffic must see
+      // the merging vehicle before its centre passes through the open side.
+      if (!c.merging) continue;
+      const merge = this.mergeLane(c);
+      if (!merge) continue;
+      const { edge, right } = merge;
+      const { s, d } = this.mergePosition(c, edge, right);
+      add({ edge, s, d, v: c.v, len: c.len, width: c.width, x: c.x, z: c.z, heading: c.heading });
+    }
     if (player) add(player);
     for (const o of others) add(o);
     for (const a of this.buckets.values()) a.sort((p, q) => p.s - q.s);
@@ -394,7 +441,7 @@ export class Traffic {
           const sRel = base + o.s;
           if (sRel <= 0) continue;
           if (sRel > maxLook) break;
-          if (Math.abs(o.d - d) > half + o.width / 2 + 0.2) continue;
+          if (!occupies(o, d, half)) continue;
           return { gap: sRel - (o.len + car.len) / 2, v: o.v };
         }
       }
@@ -411,7 +458,7 @@ export class Traffic {
     if (list) {
       for (const o of list) {
         if (o === car || o.s >= s) continue;
-        if (Math.abs(o.d - d) > half + o.width / 2 + 0.2) continue;
+        if (!occupies(o, d, half)) continue;
         const gap = s - o.s - (o.len + car.len) / 2;
         if (!best || gap < best.gap) best = { gap, v: o.v, racer: this.racers.has(o) };
       }
@@ -422,7 +469,7 @@ export class Traffic {
       const pl = this.buckets.get(pe.id);
       if (pl) {
         for (const o of pl) {
-          if (o === car || Math.abs(o.d - d) > half + o.width / 2 + 0.2) continue;
+          if (o === car || !occupies(o, d, half)) continue;
           const gap = s + pe.length - o.s - (o.len + car.len) / 2;
           if (!best || gap < best.gap) best = { gap, v: o.v, racer: this.racers.has(o) };
         }
@@ -443,6 +490,29 @@ export class Traffic {
     return clamp(a, -9, car.amax);
   }
 
+  /** If the outside lane is ending, merge while it still fits the whole
+   * vehicle. Without a safe gap, queue before the narrowing instead of
+   * letting the barrier squeeze the car into its neighbour. */
+  private laneDropGap(car: Car) {
+    const e = car.edge;
+    const i = e.idx(car.s);
+    if (e.kind !== 'main' || e.or[i] >= 0) return Infinity;
+    const ahead = e.lanesAt(car.s + 60);
+    if (ahead >= e.lanes[i]) return Infinity;
+    const lane = e.laneIndex(car.s, car.dTarget);
+    if (lane <= 0 || ahead >= lane + 0.75) return Infinity;
+    car.prepD = null;
+    car.lcTimer = 2;
+    const target = e.laneCenter(car.s, lane - 1);
+    if (this.safeChange(car, target, 3.5)) {
+      car.dTarget = target;
+      return Infinity;
+    }
+    let end = i;
+    while (end < e.n && e.lanes[end] >= lane + 0.75) end++;
+    return end * e.ds - car.s - car.len / 2;
+  }
+
   /**
    * @param player the player's car (also the focus for spawning); null in the menu
    * @param others further vehicles the traffic must respect (race opponents)
@@ -455,20 +525,25 @@ export class Traffic {
     const half = (c: Car) => c.width / 2;
     for (const car of this.cars) {
       if (!car.alive) continue;
+      car.contactStart.x = car.x;
+      car.contactStart.z = car.z;
       const e = car.edge;
       const limit = e.speedAt(car.s) / 3.6;
       // look ahead for lower limits
       const aheadLimit = e.speedAt(Math.min(e.length, car.s + 60)) / 3.6;
       let v0 = Math.min(limit, aheadLimit) * car.v0f;
       if (car.meet) v0 = this.meetSpeed(car, player, v0);
-      const lead = this.leader(car, car.d, half(car));
+      const dropGap = this.laneDropGap(car);
+      let lead = this.leader(car, car.d, half(car));
+      if (Math.abs(car.dTarget - car.d) > 0.1) {
+        const target = this.leader(car, car.dTarget, half(car));
+        if (target && (!lead || target.gap < lead.gap)) lead = target;
+      }
       let a = this.idm(car, v0, lead);
       // acceleration lane: until the car is cleared to merge, the end of the taper acts like a stop line
       const mz = e.kind === 'ramp' ? this.mergeZone.get(e.id) : undefined;
-      if (mz && car.s < mz.stopS && car.dTarget >= e.blAt(car.s) && car.dTarget <= e.brAt(car.s)) {
-        const gap = mz.stopS - car.s - car.len / 2;
-        if (gap < 150) a = Math.min(a, this.idm(car, v0, { gap, v: 0 }));
-      }
+      const stopGap = mz && !car.merging ? mz.stopS - car.s - car.len / 2 : dropGap;
+      if (stopGap < 150) a = Math.min(a, this.idm(car, v0, { gap: stopGap, v: 0 }));
       // a car timed for the player waits at the hold point of its ramp (which may lie on an earlier ramp edge)
       if (car.meet && car.waitForPlayer) {
         const k = car.meet.chain.indexOf(e);
@@ -482,7 +557,10 @@ export class Traffic {
       }
       car.acc = a;
       car.v = Math.max(0, car.v + a * dt);
-      car.s += car.v * dt;
+      // IDM's acceleration limit alone cannot stop a bumper in a sudden cut-in.
+      const room = Math.max(0, Math.min(stopGap, lead ? lead.gap - 0.2 : Infinity));
+      car.s += Math.min(car.v * dt, room);
+      if (car.v * dt > room) car.v = room >= stopGap || !lead ? 0 : Math.min(car.v, lead.v);
 
       // lane changes: indicate first, then move if the gap is still safe
       car.lcTimer -= dt;
@@ -498,7 +576,7 @@ export class Traffic {
       }
       this.laneLogic(car, dt);
       // lateral speed: about a lane in 3 s at speed, slower when crawling
-      const latRate = Math.min(1.1, 0.3 + car.v * 0.12) * dt;
+      const latRate = lateralSpeed(car) * dt;
       car.d += clamp(car.dTarget - car.d, -latRate, latRate);
       this.updateIndicators(car, dt);
 
@@ -520,6 +598,7 @@ export class Traffic {
         const fr = car.edge.frame(car.edge.length, car.d, this.f);
         nx.project(fr.x, fr.z, car.s, this.p, 12);
         car.edge = nx;
+        car.merging = false;
         const shift = this.p.d - car.d;
         if (car.prepD !== null) car.prepD += shift;
         car.d = this.p.d;
@@ -527,11 +606,6 @@ export class Traffic {
         if (nx.kind === 'main' && (!car.exit || car.exit.line !== nx.line)) this.planExit(car);
       }
       if (!car.alive) continue;
-      // keep inside the lane area
-      const bl = car.edge.blAt(car.s);
-      const br = car.edge.brAt(car.s);
-      if (car.edge.ol[car.edge.idx(car.s)] < 0) car.d = Math.max(car.d, bl + car.width / 2);
-      if (car.edge.or[car.edge.idx(car.s)] < 0) car.d = Math.min(car.d, br - car.width / 2);
       this.pose(car);
       // despawn far away
       const dx = car.x - focus.x;
@@ -540,6 +614,29 @@ export class Traffic {
     }
     this.cars = this.cars.filter((c) => c.alive);
     this.spawn(dt, player, focus, others);
+  }
+
+  private mergeLane(car: Car) {
+    const e = car.edge;
+    if (e.kind !== 'ramp') return null;
+    const mz = this.mergeZone.get(e.id);
+    if (!mz) return null;
+    // A long vehicle may have to stop with its centre still behind the
+    // opening. It must be able to look for a gap from that waiting position.
+    const at = e.idx(car.s);
+    if (at < mz.start && car.s < mz.stopS - car.len / 2 - car.s0 - 1) return null;
+    const i = Math.max(mz.start, at);
+    const right = e.or[i] >= 0;
+    const edge = this.net.edges[right ? e.or[i] : e.ol[i]];
+    if (edge?.kind !== 'main') return null;
+    return { edge, right };
+  }
+
+  private mergePosition(car: Car, edge: Edge, right: boolean) {
+    const f = car.edge.frame(car.s, car.d, this.f);
+    const { s } = edge.project(f.x, f.z, edge.length / 2, this.p, edge.n);
+    const lane = right ? 0 : Math.max(0, Math.round(edge.lanesAt(s)) - 1);
+    return { s, d: edge.laneCenter(s, lane) };
   }
 
   private laneLogic(car: Car, dt: number) {
@@ -551,21 +648,25 @@ export class Traffic {
     // merging from an entrance ramp onto the main line through the open side of the acceleration lane
     // (the open side at the start of an exit ramp is the deceleration lane: cars keep going)
     const i = e.idx(car.s);
-    const mz = e.kind === 'ramp' ? this.mergeZone.get(e.id) : undefined;
-    if (mz && i >= mz.start && (e.ol[i] >= 0 || e.or[i] >= 0)) {
-      const sideRight = e.or[i] >= 0;
-      const target = this.net.edges[sideRight ? e.or[i] : e.ol[i]];
-      if (target.kind === 'main' && car.lcTimer <= 0 && !car.waitForPlayer) {
+    const merge = this.mergeLane(car);
+    if (merge) {
+      const { edge: target, right: sideRight } = merge;
+      if (car.merging) return;
+      car.dTarget = this.laneTarget(e, car.s, curLane, car.width / 2);
+      if (car.lcTimer <= 0 && !car.waitForPlayer) {
         car.lcTimer = 0.4;
-        const fr = e.frame(car.s, car.d, this.f);
-        target.project(fr.x, fr.z, target.length / 2, this.p, target.n);
-        const tl = Math.max(0, Math.round(target.lanesAt(this.p.s)) - 1);
-        const laneD = sideRight ? target.laneCenter(this.p.s, 0) : target.laneCenter(this.p.s, tl);
-        const lead = this.leaderAt(target, this.p.s, laneD, car);
-        const foll = this.follower(car, target, this.p.s, laneD, car.width / 2);
+        // Do not squeeze past the front of a queue through the same taper.
+        const queue = this.buckets.get(e.id);
+        if (queue?.some((o) => o.s > car.s && o.s - car.s < (o.len + car.len) / 2 + 4 && occupies(o, car.d, car.width / 2))) return;
+        const { s, d } = this.mergePosition(car, target, sideRight);
+        const lead = this.leaderAt(target, s, d, car);
+        const foll = this.follower(car, target, s, d, car.width / 2);
         const okLead = !lead || lead.gap > car.v * 0.5 + 4;
         const okFoll = !foll || foll.gap > Math.max(0, foll.v - car.v) * 1.5 + foll.v * 0.6 + 4;
-        if (okLead && okFoll) car.dTarget = sideRight ? e.brAt(car.s) + 2.0 : e.blAt(car.s) - 2.0;
+        if (okLead && okFoll) {
+          car.merging = true;
+          car.dTarget = sideRight ? e.brAt(car.s) + 2.0 : e.blAt(car.s) - 2.0;
+        }
       }
       return;
     }
@@ -692,7 +793,7 @@ export class Traffic {
     if (!list) return null;
     for (const o of list) {
       if (o === car || o.s <= s) continue;
-      if (Math.abs(o.d - d) > car.width / 2 + o.width / 2 + 0.2) continue;
+      if (!occupies(o, d, car.width / 2)) continue;
       return { gap: o.s - s - (o.len + car.len) / 2, v: o.v };
     }
     return null;
@@ -717,27 +818,20 @@ export class Traffic {
       const lo = Math.min(car.d, dTarget) - car.width / 2;
       const hi = Math.max(car.d, dTarget) + car.width / 2;
       for (const o of list) {
-        if (o === car || 'kindIdx' in o || Math.abs(o.s - car.s) > (o.len + car.len) / 2 + 2) continue;
-        if (o.d + o.width / 2 > lo && o.d - o.width / 2 < hi) return false;
+        if (o === car || Math.abs(o.s - car.s) > (o.len + car.len) / 2 + 2) continue;
+        if (occupies(o, (lo + hi) / 2, (hi - lo) / 2)) return false;
       }
     }
     return true;
   }
 
   private transfer(car: Car, n: Edge) {
+    if (n.kind === 'main' && !car.merging) return;
     const fr = car.edge.frame(car.s, car.d, this.f);
-    let best = 0;
-    let bd = Infinity;
-    for (let i = 0; i < n.n; i += 3) {
-      const d = (n.x[i] - fr.x) ** 2 + (n.z[i] - fr.z) ** 2;
-      if (d < bd) {
-        bd = d;
-        best = i;
-      }
-    }
-    n.project(fr.x, fr.z, best * n.ds, this.p, 16);
-    if (this.p.s < 0 || this.p.s > n.length) return;
+    n.projectAtHeight(fr.x, fr.z, fr.y, this.p);
+    if (this.p.s < 0 || this.p.s > n.length || Math.abs(n.yAt(this.p.s) - fr.y) > 1) return;
     car.edge = n;
+    car.merging = false;
     car.s = this.p.s;
     car.d = this.p.d;
     const lanes = Math.max(1, Math.round(n.lanesAt(car.s)));
@@ -789,7 +883,7 @@ export class Traffic {
           if (this.cars.some(taken) || others.some(taken)) continue;
           const lim = loc.edge.speedAt(loc.s) / 3.6;
           const v = this.density === 'rush' ? lim * (0.2 + this.rnd() * 0.4) : lim * (0.85 + this.rnd() * 0.2);
-          this.cars.push(this.makeCar(loc.edge, loc.s, lane, v));
+          this.insert(this.makeCar(loc.edge, loc.s, lane, v));
         }
       }
     }
@@ -837,7 +931,7 @@ export class Traffic {
     // where on the ramp a car averaging ~8.5 m/s reaches the acceleration lane together with the player;
     // otherwise start further up (out of sight) and let the car pace itself — always short of the stop line
     const zone = this.mergeZoneLength(chain);
-    const ideal = zone + (Math.max(0, bestAhead - zone) * 8.5) / pv;
+    const ideal = zone + (Math.max(0, bestAhead - zone - mergeLead(pv)) * 8.5) / pv;
     const top = chain.length - 4;
     const lowest = chain.length - chain.hold + 25;
     if (lowest > top) return;
@@ -870,7 +964,7 @@ export class Traffic {
     if (this.cars.some((c) => c.edge === e && Math.abs(c.s - s) < 30 && Math.abs(c.d - dLane) < 2.5)) return;
     const lim = e.speedAt(s) / 3.6;
     const v = this.density === 'rush' ? lim * (0.35 + this.rnd() * 0.4) : lim * (0.85 + this.rnd() * 0.15);
-    this.cars.push(this.makeCar(e, s, lane, v));
+    this.insert(this.makeCar(e, s, lane, v));
   }
 
   /** Places a car `back` metres before the end of an entrance ramp chain (if that spot is free and out of sight). */
@@ -893,8 +987,7 @@ export class Traffic {
     const lanes = Math.max(1, Math.round(e.lanesAt(s)));
     const lane = Math.floor(this.rnd() * lanes);
     const car = this.makeCar(e, s, lane, (e.speedAt(s) / 3.6) * (0.75 + this.rnd() * 0.15));
-    this.cars.push(car);
-    return car;
+    return this.insert(car) ? car : null;
   }
 
   /**
@@ -926,9 +1019,8 @@ export class Traffic {
     const pos = ch.length - rem;
     car.waitForPlayer = lead > 160 && pos < ch.hold - 2;
     if (rem <= zone) return car.waitForPlayer ? Math.min(v0, Math.max(3, player.v * 0.5)) : v0;
-    // reach the start of the acceleration lane when the player is still ~25 m short of it
     const dCar = rem - zone;
-    const dPlayer = ahead - zone - 25;
+    const dPlayer = ahead - zone - mergeLead(player.v);
     if (dPlayer <= 0) return v0;
     return clamp(dCar / (dPlayer / Math.max(player.v, 4)), 3, v0);
   }
