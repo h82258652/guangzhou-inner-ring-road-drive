@@ -7,6 +7,7 @@
 import type { Edge, RoadNetwork } from '../road/Network';
 import type { GameOptions } from '../core/Settings';
 import type { CameraFile, ExitFile, LineId } from '../shared/types';
+import { type TripGuide, TripNavigator } from './Navigation';
 
 export interface Violation {
   kind: string;
@@ -43,7 +44,10 @@ export class Session {
   private reverseT = 0;
   private lastReverseViolation = -100;
   private hitCooldown = 0;
-  destination: ExitFile | null = null;
+  readonly destination: ExitFile | null = null;
+  private readonly navigator: TripNavigator | null = null;
+  guidance: TripGuide | null = null;
+  private previousEdge: Edge | null = null;
   private onExitRamp: ExitFile | null = null;
   missed = false;
   ended = false;
@@ -56,6 +60,7 @@ export class Session {
   ) {
     this.line = options.line;
     if (options.mode === 'trip') this.destination = net.exits.find((x) => x.line === options.line && x.code === options.destination) ?? null;
+    if (this.destination) this.navigator = new TripNavigator(net, this.destination);
   }
 
   toggleSignal(dir: -1 | 1) {
@@ -166,33 +171,63 @@ export class Session {
       }
     } else this.prevLineS = null;
 
-    // exits / terminals
-    if (e.kind === 'ramp') {
-      const x = this.net.exits.find((xx) => xx.edge === e.id);
-      if (x && this.onExitRamp !== x) {
-        this.onExitRamp = x;
-        const isDest = this.destination && x === this.destination;
-        ev.push({ type: 'toast', text: `驶入${x.code ? ` ${x.code} ` : ''}出口匝道 · ${x.names.join(' / ')}`, kind: isDest || !this.destination ? 'info' : 'warn' });
-      }
-    }
-    if (p.terminal) {
-      const node = this.net.nodes.get(p.terminal.to);
-      const name = node?.terminal?.name ?? '';
-      const exit = this.net.exits.find((xx) => xx.terminals.includes(p.terminal!.to)) ?? this.onExitRamp;
-      this.ended = true;
-      const done = this.destination && exit === this.destination;
-      ev.push({ type: 'chime' });
-      ev.push({
-        type: 'end',
-        end: {
-          reason: done ? 'trip-done' : 'exit',
-          title: done ? `行程完成：到达 ${exit!.code} ${exit!.names[0]}` : `已驶离内环路${exit ? `：${[exit.code, exit.names[0]].filter(Boolean).join(' ')}` : ''}`,
-          exit: exit ?? null,
-          terminalName: name,
-        },
-      });
+    this.updateExit(e, p.s, p.terminal, ev);
+    if (this.navigator && !this.ended) {
+      const prev = this.guidance?.turn;
+      this.guidance = this.navigator.guide(e, p.s, p.d, this.onExitRamp);
+      const turn = this.guidance.turn;
+      if (prev && turn && p.gear > 0 && (turn.exit !== prev.exit || turn.distance - prev.distance > this.net.lines[this.line].length / 2)) {
+        this.missed = true;
+        ev.push({ type: 'toast', kind: 'warn', text: `已错过 ${prev.exit.code} 出口 · 已重新规划路线` });
+      } else if (this.guidance.lanes || this.onExitRamp === this.destination) this.missed = false;
+      if (this.missed && turn && !this.guidance.lanes) this.guidance.instruction = `已重新规划 · 沿 ${this.line}线继续行驶`;
     }
     return ev;
+  }
+
+  private updateExit(e: Edge, s: number, terminal: Edge | null, ev: SessionEvent[]) {
+    const prev = this.previousEdge;
+    this.previousEdge = e;
+    if (e.kind === 'main') {
+      const x = this.onExitRamp;
+      // A connector ends at the far merge, not when the driver ducks back out of the departure taper.
+      if (x && x === this.destination && !x.terminals.length && prev && atMerge(prev, e)) this.finishExit(x, ev);
+      // Avoid repeating the entry toast while straddling the open side.
+      if (x && (x.side === 'left' ? e.ol : e.or)[e.idx(s)] !== x.edge) this.onExitRamp = null;
+      return;
+    }
+    if (e !== prev && !this.onExitRamp) {
+      const x = this.net.exits.find((xx) => xx.edge === e.id);
+      // The same connector also serves as an entrance when starting near its far end.
+      const entering = prev ? atMerge(e, prev) : this.options.start.startsWith('ramp:');
+      if (x && !entering) {
+        this.onExitRamp = x;
+        const planned = !this.destination || x === this.destination || x === this.guidance?.turn?.exit;
+        ev.push({ type: 'toast', text: `驶入${x.code ? ` ${x.code} ` : ''}出口匝道 · ${x.names.join(' / ')}`, kind: planned ? 'info' : 'warn' });
+      }
+    }
+    if (terminal) {
+      // Different exits (even on opposite lines) can feed the same final ramp.
+      const exit = this.onExitRamp?.terminals.includes(terminal.to)
+        ? this.onExitRamp
+        : this.net.exits.find((x) => x.line === this.line && x.terminals.includes(terminal.to)) ?? null;
+      this.finishExit(exit, ev, this.net.nodes.get(terminal.to)?.terminal?.name);
+    }
+  }
+
+  private finishExit(exit: ExitFile | null, ev: SessionEvent[], terminalName = '') {
+    this.ended = true;
+    const done = exit && exit === this.destination;
+    ev.push({ type: 'chime' });
+    ev.push({
+      type: 'end',
+      end: {
+        reason: done ? 'trip-done' : 'exit',
+        title: done ? `行程完成：到达 ${exit.code} ${exit.names[0]}` : `已驶离内环路${exit ? `：${[exit.code, exit.names[0]].filter(Boolean).join(' ')}` : ''}`,
+        exit,
+        terminalName,
+      },
+    });
   }
 
   private checkCameras(line: LineId, s0: number, delta: number, v: number, _p: { edge: Edge; s: number }, ev: SessionEvent[]) {
@@ -237,33 +272,6 @@ export class Session {
     return best;
   }
 
-  guidance(e: Edge, s: number, d: number): string | null {
-    if (!this.destination) return null;
-    const x = this.destination;
-    if (e.kind === 'ramp') {
-      return this.onExitRamp === x ? `沿匝道行驶 · 前往 ${x.names.join(' / ')}` : null;
-    }
-    const ls = this.net.lineS(e, s);
-    if (ls == null || e.line !== x.line) return `请驶入内环路 ${x.line}线`;
-    const L = this.net.lines[x.line].length;
-    const dist = (((x.s - ls) % L) + L) % L;
-    const side = x.side === 'right' ? '右' : '左';
-    if (dist > L - 150) {
-      const lanes = e.lanesAt(s);
-      const lane = Math.floor((d + (lanes * e.laneWidth) / 2) / e.laneWidth);
-      const outer = x.side === 'right' ? Math.ceil(lanes) - 1 : 0;
-      return lane === outer ? `${x.code} 出口 · 向${side}驶入匝道` : `已错过 ${x.code} 出口的最佳变道时机`;
-    }
-    if (dist < 1800) {
-      const lanes = e.lanesAt(s);
-      const lane = Math.floor((d + (lanes * e.laneWidth) / 2) / e.laneWidth);
-      const outer = x.side === 'right' ? Math.ceil(lanes) - 1 : 0;
-      const ds = dist >= 1000 ? `${(dist / 1000).toFixed(1)} 公里` : `${Math.round(dist / 50) * 50} 米`;
-      return `前方 ${ds} ${x.code} 出口（${x.names[0]}）${lane === outer ? '' : `，请靠${side}行驶`}`;
-    }
-    return `目标：${x.code} ${x.names[0]} · 剩余约 ${(dist / 1000).toFixed(1)} 公里`;
-  }
-
   stats(): string {
     const avg = this.t > 1 ? (this.distance / this.t) * 3.6 : 0;
     const lap = this.options.mode === 'lap' && this.prevLineS != null ? `<br/>本圈 <b>${fmtTime(this.t - this.lapStartT)}</b> · 进度 ${Math.max(0, Math.min(100, (this.lapProgress / this.net.lines[this.line].length) * 100)).toFixed(0)}%` : '';
@@ -289,6 +297,11 @@ export class Session {
     rows.push(['驾驶评分', `${Math.max(0, 100 - penalty)} / 100`]);
     return rows;
   }
+}
+
+/** A driver can cross the open side before the merge node or follow the ramp to its end. */
+function atMerge(ramp: Edge, main: Edge) {
+  return ramp.kind === 'ramp' && main.kind === 'main' && (main.to === ramp.to || main.from === ramp.to);
 }
 
 export function fmtTime(t: number) {

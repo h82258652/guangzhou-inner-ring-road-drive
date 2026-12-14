@@ -3,6 +3,8 @@ import { Autopilot, loadNetwork } from './helpers';
 import { VehicleDynamics, SEDAN } from '../src/vehicle/Dynamics';
 import { type Edge, newProjection } from '../src/road/Network';
 import type { LineId } from '../src/shared/types';
+import { defaultSettings } from '../src/core/Settings';
+import { Session, type SessionEvent } from '../src/game/Session';
 
 const net = loadNetwork();
 const DT = 1 / 120;
@@ -70,12 +72,14 @@ describe('autopilot on the network', () => {
     }, 120000);
   }
 
-  it('can take exit ramps to their end (or through a connector back onto the ring)', () => {
+  it('finishes each trip via its own exit, including shared terminals and connectors', () => {
     const tested: string[] = [];
     const label = (xx: (typeof net.exits)[number]) => xx.code || `${xx.names[0]}(${xx.line})`;
     for (const x of net.exits) {
       // exits onto 东濠涌高架 lead back onto the ring instead of ending at a street
       const rejoins = x.terminals.length === 0;
+      const session = new Session(net, { ...defaultSettings().options, line: x.line, mode: x.code ? 'trip' : 'free', destination: x.code });
+      let result: SessionEvent['end'];
       const ramp = net.edges[x.edge];
       const through = ramp.pred[0].succ.find((n) => n.kind === 'main' && n.line === x.line)!;
       // start 200 m before the diverge in the outer lane, then steer into the ramp lane
@@ -106,13 +110,19 @@ describe('autopilot on the network', () => {
       };
       let t = 0;
       let reachedRamp = false;
+      let crossedViaduct = false;
       let rejoined = false;
       while (t < (rejoins ? 600 : 240)) {
-        ap.step(DT, 45);
+        const { impact } = ap.step(DT, 45);
         t += DT;
+        const { edge, s, d, terminal } = ap.tracker;
+        const events = session.update(DT, { edge, s, d, terminal, impact, speed: ap.dyn.vx, gear: ap.dyn.gear });
+        result = events.find((ev) => ev.type === 'end')?.end;
         if (ap.tracker.edge.kind === 'ramp') reachedRamp = true;
         if (ap.tracker.terminal) break;
-        if (rejoins && reachedRamp && ap.tracker.edge.kind === 'main') {
+        // The tracker can move back and forth across the open side at the departure taper.
+        if (rejoins && edge === ramp && s > ramp.length / 2) crossedViaduct = true;
+        if (crossedViaduct && edge.kind === 'main') {
           rejoined = true;
           break;
         }
@@ -124,6 +134,7 @@ describe('autopilot on the network', () => {
           if (past > 500 && past < L / 2) break;
         }
       }
+      expect.soft(result, label(x)).toMatchObject({ reason: x.code ? 'trip-done' : 'exit', exit: { code: x.code } });
       if (reachedRamp && (rejoins ? rejoined && ap.maxImpact < 2 : ap.tracker.terminal)) tested.push(label(x));
     }
     // every exit (numbered or not) can be taken to the end of its ramp

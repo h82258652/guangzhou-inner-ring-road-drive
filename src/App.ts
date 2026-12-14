@@ -338,7 +338,7 @@ export class App {
     this.rig.views = { ...this.player.cams, bike };
     this.rig.reset();
     this.hud.show(true);
-    this.touch.show(this.input.usingTouch);
+    this.touch.show(true);
     this.state = 'driving';
     if (racing) this.hud.toast(`${bike ? '电鸡大赛' : '竞速模式'} · ${(this.race!.distance / 1000).toFixed(1)} km · 无视交通法规`, 'warn', 3000);
     else this.hud.toast(`内环路 ${o.line}线 · ${o.line === 'A' ? '逆时针' : '顺时针'} · 限速 60`, 'info', 3000);
@@ -409,6 +409,7 @@ export class App {
     const race = this.race;
     if (!race || !this.session || this.state === 'ended') return;
     this.state = 'ended';
+    this.touch.show(false);
     this.audio.suspend(true);
     const rank = race.rankOf(race.player);
     const title = dnf ?? `${rank === 1 ? '冠军！' : `第 ${rank} 名`} · ${fmtRaceTime(race.player.finish ?? race.clock)}`;
@@ -429,13 +430,10 @@ export class App {
   private pause() {
     if (this.state !== 'driving') return;
     this.state = 'paused';
+    this.touch.show(false);
     this.audio.suspend(true);
     this.menu.showPause({
-      resume: () => {
-        this.menu.hide();
-        this.audio.suspend(false);
-        this.state = 'driving';
-      },
+      resume: () => this.resume(),
       restart: () => {
         this.menu.hide();
         if (this.lastOptions) this.begin(this.lastOptions);
@@ -444,15 +442,25 @@ export class App {
     });
   }
 
+  private resume() {
+    this.menu.hide();
+    this.audio.suspend(false);
+    this.touch.show(true);
+    this.state = 'driving';
+  }
+
   private endSession(title: string, reason: string, exitEdge?: Edge | null) {
     if (!this.session) return;
     this.state = 'ended';
+    this.touch.show(false);
     this.audio.suspend(true);
     const rows = this.session.summary();
     const extra: { label: string; fn: () => void }[] = [];
     if (reason !== 'lap' && this.player) {
       for (const line of ['A', 'B'] as LineId[]) {
-        extra.push({ label: `就近上内环路 ${line}线 继续`, fn: () => this.rejoin(line) });
+        const target = this.session.destination;
+        const label = reason === 'exit' && target?.line === line ? `就近上 ${line}线 · 继续前往 ${target.code}` : `就近上内环路 ${line}线 继续`;
+        extra.push({ label, fn: () => this.rejoin(line) });
       }
     }
     void exitEdge;
@@ -479,9 +487,9 @@ export class App {
         best = i;
       }
     });
-    const o = { ...this.lastOptions, line, start: best >= 0 ? `ramp:${best}` : 'main:40', mode: this.lastOptions.mode === 'lap' ? ('free' as const) : this.lastOptions.mode };
+    const mode = this.session?.destination?.line === line ? 'trip' : 'free';
     this.menu.hide();
-    this.begin(o);
+    this.begin({ ...this.lastOptions, line, start: best >= 0 ? `ramp:${best}` : 'main:40', mode });
   }
 
   /** Debug helper for automated checks: coarse grid of average screen colours (hex), top row first. */
@@ -567,11 +575,7 @@ export class App {
     if (this.state === 'driving' && this.player && this.session) this.drive(dt);
     else if (this.state === 'menu') this.attract(dt);
     else if (this.state === 'paused' || this.state === 'ended') {
-      if (this.input.consume('pause') && this.state === 'paused') {
-        this.menu.hide();
-        this.audio.suspend(false);
-        this.state = 'driving';
-      }
+      if (this.input.consume('pause') && this.state === 'paused') this.resume();
     }
     // world updates
     const focus = this.player && this.state !== 'menu' ? this.player.group.position : this.camera.position;
@@ -745,7 +749,8 @@ export class App {
     const viaduct = isConnectorSection(section) ? section : null;
     if (viaduct && viaduct !== this.lastViaduct && !race) this.hud.toast(`${viaduct} · 双层高架 · 限速 40 km/h`, 'info', 3000);
     this.lastViaduct = viaduct;
-    const nx = race ? null : session.nextExit(t.edge, t.s);
+    const nx = race || session.guidance?.lanes ? null : session.nextExit(t.edge, t.s);
+    this.touch.updateSignal(session.signal);
     this.hud.update(
       {
         speedKmh: player.speedKmh,
@@ -756,7 +761,7 @@ export class App {
         onRamp: t.edge.kind === 'ramp',
         section,
         nextExit: nx ? { code: nx.x.code, name: nx.x.names[0], dist: nx.dist, side: nx.x.side } : null,
-        guidance: race ? null : session.guidance(t.edge, t.s, t.d),
+        guidance: session.guidance,
         stats: session.stats(),
         signal: session.signal,
         hazard: player.hazard,
@@ -769,9 +774,8 @@ export class App {
       },
       dt,
     );
-    const dest = session.destination ? this.net.edges[session.destination.edge] : null;
     const others = race ? race.rivals.map((r) => ({ x: r.car.dyn.x, z: r.car.dyn.z, color: r.color })) : [];
-    this.minimap.draw(player.dyn.x, player.dyn.z, heading, t.edge.line ?? session.line, dest ? { x: dest.x[0], z: dest.z[0] } : null, others);
+    this.minimap.draw(player.dyn.x, player.dyn.z, heading, t.edge.line ?? session.line, session.guidance, others);
     this.audio.update(dt, {
       rpm: player.dyn.rpm,
       throttle: player.dyn.throttleOut,

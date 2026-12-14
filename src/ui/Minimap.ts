@@ -1,6 +1,7 @@
 /** Minimap: rotating local map (or whole-ring overview) with both lines, exits and the player. */
 import type { RoadNetwork } from '../road/Network';
 import type { CityFile, LineId } from '../shared/types';
+import type { TripGuide } from '../game/Navigation';
 
 export class Minimap {
   readonly el: HTMLDivElement;
@@ -76,14 +77,38 @@ export class Minimap {
     this.el.classList.toggle('big', this.big);
   }
 
-  draw(px: number, pz: number, heading: number, line: LineId | null, target?: { x: number; z: number } | null, others: { x: number; z: number; color: number }[] = []) {
+  private drawRoute(guide: TripGuide, px: number, pz: number, scale: number) {
+    const g = this.g;
+    g.beginPath();
+    g.moveTo(px, pz);
+    // On the rotating map show only the road ahead, not the return leg of a long detour.
+    let remaining = this.big ? Infinity : 1400;
+    let start = guide.startS;
+    for (const edge of guide.route) {
+      const end = edge.idx(start + remaining);
+      for (let i = edge.idx(start) + 1; i < end; i += this.big ? 12 : 4) g.lineTo(edge.x[i], edge.z[i]);
+      g.lineTo(edge.x[end], edge.z[end]);
+      remaining -= edge.length - start;
+      if (remaining <= 0) break;
+      start = 0;
+    }
+    const width = this.big ? 7 : 12;
+    g.strokeStyle = '#062f36';
+    g.lineWidth = (width + 5) / scale;
+    g.stroke();
+    g.strokeStyle = '#52f5d2';
+    g.lineWidth = width / scale;
+    g.stroke();
+  }
+
+  draw(px: number, pz: number, heading: number, line: LineId | null, guide: TripGuide | null, others: { x: number; z: number; color: number }[] = []) {
     const g = this.g;
     const W = this.canvas.width;
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.clearRect(0, 0, W, W);
     g.fillStyle = '#121a20';
     g.fillRect(0, 0, W, W);
-    const scale = this.big ? W / 10500 : W / 1900;
+    const scale = this.big ? W / 10500 : W / (guide ? 1300 : 1900);
     g.save();
     g.translate(W / 2, W / 2);
     if (!this.big) g.rotate(-heading - Math.PI / 2);
@@ -102,6 +127,7 @@ export class Minimap {
       g.lineWidth = ((l === line ? 8 : 5) / scale) * (this.big ? 0.8 : 1);
       g.stroke(this.paths[l]);
     }
+    if (guide) this.drawRoute(guide, px, pz, scale);
     // exits of the current line
     if (line) {
       g.fillStyle = '#fff';
@@ -114,19 +140,34 @@ export class Minimap {
         g.beginPath();
         g.arc(ex, ez, 6 / scale, 0, Math.PI * 2);
         g.fill();
-        if (this.big) {
+        if (this.big && x !== guide?.destination) {
           g.fillStyle = '#ffd34d';
           g.fillText(x.code, ex + 8 / scale, ez - 8 / scale);
           g.fillStyle = '#fff';
         }
       }
     }
-    if (target) {
+    const marker = this.big ? guide?.destination : guide?.turn && guide.turn.distance < 650 ? guide.turn.exit : null;
+    if (marker) {
+      const target = this.net.edges[marker.edge];
+      g.save();
+      g.translate(target.x[0], target.z[0]);
+      if (!this.big) g.rotate(heading + Math.PI / 2);
       g.strokeStyle = '#ffd34d';
-      g.lineWidth = 5 / scale;
+      g.lineWidth = 4 / scale;
       g.beginPath();
-      g.arc(target.x, target.z, 18 / scale, 0, Math.PI * 2);
+      g.arc(0, 0, (this.big ? 10 : 16) / scale, 0, Math.PI * 2);
       g.stroke();
+      g.font = `bold ${(this.big ? 19 : 36) / scale}px sans-serif`;
+      g.strokeStyle = '#121a20';
+      g.fillStyle = '#ffd34d';
+      const left = this.big && target.x[0] < px;
+      g.textAlign = left ? 'right' : 'left';
+      const dx = (left ? -18 : 18) / scale;
+      const dy = (this.big ? 6 : -12) / scale;
+      g.strokeText(marker.code, dx, dy);
+      g.fillText(marker.code, dx, dy);
+      g.restore();
     }
     // race opponents
     g.strokeStyle = '#000';
@@ -142,7 +183,7 @@ export class Minimap {
     g.save();
     g.translate(px, pz);
     g.rotate(heading);
-    const s = (this.big ? 26 : 18) / scale;
+    const s = (this.big ? (guide ? 15 : 26) : 18) / scale;
     g.fillStyle = '#ffd34d';
     g.strokeStyle = '#000';
     g.lineWidth = 2 / scale;

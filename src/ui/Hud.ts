@@ -1,6 +1,7 @@
 /** Heads-up display: speedometer, speed limit, line badge, section, next exit, guidance, stats, toasts. */
 import type { LineId } from '../shared/types';
 import { isConnectorSection } from '../road/Network';
+import type { TripGuide } from '../game/Navigation';
 
 /** Race information shown instead of the trip panels. */
 export interface RaceHudState {
@@ -25,7 +26,7 @@ export interface HudState {
   onRamp: boolean;
   section: string;
   nextExit: { code: string; name: string; dist: number; side: 'left' | 'right' } | null;
-  guidance: string | null;
+  guidance: TripGuide | null;
   stats: string;
   signal: -1 | 0 | 1;
   hazard: boolean;
@@ -59,6 +60,7 @@ export class Hud {
   private nitroFill: HTMLDivElement;
   private lastKey = '';
   private lastCount = '';
+  private lastGuide = '';
   private blink = 0;
 
   constructor(root: HTMLElement) {
@@ -70,7 +72,7 @@ export class Hud {
         <div class="section"></div>
         <div class="nextexit hidden"></div>
       </div>
-      <div class="guidance"></div>
+      <div class="guidance hidden"></div>
       <div class="stats"></div>
       <div class="toasts"></div>
       <div class="limit">60</div>
@@ -159,10 +161,7 @@ export class Hud {
       const ds = d >= 1000 ? `${(d / 1000).toFixed(1)} km` : `${Math.round(d / 10) * 10} m`;
       this.nextEl.innerHTML = `<span class="code">${escapeHtml(s.nextExit.code)}</span>${escapeHtml(s.nextExit.name)}${s.nextExit.side === 'left' ? ' ↖左侧' : ''}<span class="dist">${ds}</span>`;
     } else this.nextEl.classList.add('hidden');
-    if (s.guidance) {
-      this.guideEl.style.display = 'block';
-      this.guideEl.textContent = s.guidance;
-    } else this.guideEl.style.display = 'none';
+    this.updateGuide(s.guidance);
     if (!s.race) this.statsEl.innerHTML = s.stats;
     this.blink += dt;
     const on = Math.floor(this.blink * 2.6) % 2 === 0;
@@ -170,6 +169,25 @@ export class Hud {
     spans[0].classList.toggle('on', (s.signal === -1 || s.hazard) && on);
     spans[1].classList.toggle('on', (s.signal === 1 || s.hazard) && on);
     this.fpsEl.textContent = `${Math.round(s.fps)} FPS · ${s.camName}${s.lightsOn ? ' · 大灯开' : ''}`;
+  }
+
+  private updateGuide(guide: TripGuide | null) {
+    this.guideEl.classList.toggle('hidden', !guide);
+    if (!guide) return;
+    const { title, instruction, lanes } = guide;
+    const key = `${title}|${instruction}|${lanes?.count}|${lanes?.current}|${lanes?.recommended}|${lanes?.turn}`;
+    if (key === this.lastGuide) return;
+    this.lastGuide = key;
+    let strip = '';
+    if (lanes) {
+      const { count, current, recommended, turn } = lanes;
+      const arrows = Array.from({ length: count }, (_, i) => {
+        const arrow = i !== recommended || !turn ? '↑' : turn === 'left' ? '↖' : '↗';
+        return `<span class="${i === current ? 'current' : ''} ${i === recommended ? 'recommended' : ''}">${arrow}</span>`;
+      });
+      strip = `<div class="lanes" role="img" aria-label="从左数，当前第 ${current + 1} 车道，建议第 ${recommended + 1} 车道">${arrows.join('')}</div>`;
+    }
+    this.guideEl.innerHTML = `${strip}<div><b>${escapeHtml(title)}</b><div>${escapeHtml(instruction)}</div></div>`;
   }
 
   /** Race panel (position, clock, distance to go), standings in place of the trip stats, countdown. */

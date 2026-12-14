@@ -1,17 +1,44 @@
-/** On-screen touch controls (steering pad, throttle, brake, camera). */
+/** On-screen driving controls. */
 import type { Input } from '../core/Input';
 
 export class TouchControls {
   readonly el: HTMLDivElement;
+  private driving = false;
+  private signal = 0;
 
   constructor(
-    root: HTMLElement,
+    private readonly root: HTMLElement,
     readonly input: Input,
   ) {
     this.el = document.createElement('div');
     this.el.className = 'touch';
-    this.el.innerHTML = `<div class="pad steer">◀ 转向 ▶</div><div class="pad gas">油门</div><div class="pad brk">刹车</div><div class="pad nos">N₂</div><div class="pad btn" data-a="camera">视角</div>`;
+    this.el.innerHTML = `
+      <div class="steering">
+        <button class="pad" data-a="signalLeft" aria-label="左转向灯" aria-pressed="false">◀ 左灯</button>
+        <button class="pad" data-a="signalRight" aria-label="右转向灯" aria-pressed="false">右灯 ▶</button>
+        <div class="pad steer">◀　转向　▶</div>
+      </div>
+      <div class="pedals">
+        <button class="pad nos" aria-label="氮气加速">N₂</button>
+        <button class="pad gas">油门</button>
+        <button class="pad brk">刹车</button>
+      </div>
+      <div class="actions">
+        <button class="pad" data-a="camera">视角</button>
+        <button class="pad" data-a="reset">复位</button>
+        <button class="pad" data-a="pause">暂停</button>
+      </div>`;
     root.appendChild(this.el);
+    for (const action of ['camera', 'reset', 'pause', 'signalLeft', 'signalRight'] as const) {
+      const button = this.el.querySelector<HTMLButtonElement>(`[data-a="${action}"]`)!;
+      // A second finger (e.g. while holding the gas) gets pointer events but no click.
+      button.addEventListener('pointerdown', (e) => {
+        if (e.button === 0) input.trigger(action);
+      });
+      button.addEventListener('click', (e) => {
+        if (e.detail === 0) input.trigger(action);
+      });
+    }
     const steer = this.el.querySelector('.steer') as HTMLElement;
     const setSteer = (e: PointerEvent) => {
       const r = steer.getBoundingClientRect();
@@ -22,39 +49,46 @@ export class TouchControls {
       setSteer(e);
     });
     steer.addEventListener('pointermove', (e) => {
-      if (e.buttons || e.pointerType === 'touch') setSteer(e);
+      if (steer.hasPointerCapture(e.pointerId)) setSteer(e);
     });
-    steer.addEventListener('pointerup', () => (input.touch.steer = 0));
-    steer.addEventListener('pointercancel', () => (input.touch.steer = 0));
-    const hold = (sel: string, key: 'throttle' | 'brake') => {
+    steer.addEventListener('lostpointercapture', () => (input.touch.steer = 0));
+    const hold = (sel: string, set: (held: boolean) => void) => {
       const el = this.el.querySelector(sel) as HTMLElement;
       el.addEventListener('pointerdown', (e) => {
         el.setPointerCapture(e.pointerId);
-        input.touch[key] = 1;
+        set(true);
       });
-      const up = () => (input.touch[key] = 0);
-      el.addEventListener('pointerup', up);
-      el.addEventListener('pointercancel', up);
+      el.addEventListener('lostpointercapture', () => set(false));
     };
-    hold('.gas', 'throttle');
-    hold('.brk', 'brake');
-    const nos = this.el.querySelector('.nos') as HTMLElement;
-    nos.addEventListener('pointerdown', (e) => {
-      nos.setPointerCapture(e.pointerId);
-      input.touch.nitro = true;
-    });
-    for (const ev of ['pointerup', 'pointercancel'] as const) nos.addEventListener(ev, () => (input.touch.nitro = false));
-    (this.el.querySelector('[data-a="camera"]') as HTMLElement).addEventListener('pointerdown', () => input.trigger('camera'));
+    hold('.gas', (held) => (input.touch.throttle = Number(held)));
+    hold('.brk', (held) => (input.touch.brake = Number(held)));
+    hold('.nos', (held) => (input.touch.nitro = held));
+    input.usingTouch = window.matchMedia('(pointer: coarse)').matches;
+    window.addEventListener('blur', () => this.release());
     window.addEventListener(
       'touchstart',
       () => {
         input.usingTouch = true;
+        this.show(this.driving);
       },
       { once: true, passive: true },
     );
   }
 
+  private release() {
+    this.input.touch = { throttle: 0, brake: 0, steer: 0, nitro: false };
+  }
+
+  updateSignal(signal: -1 | 0 | 1) {
+    if (this.signal === signal) return;
+    this.signal = signal;
+    this.el.querySelector('[data-a="signalLeft"]')!.setAttribute('aria-pressed', String(signal === -1));
+    this.el.querySelector('[data-a="signalRight"]')!.setAttribute('aria-pressed', String(signal === 1));
+  }
+
   show(on: boolean) {
-    this.el.classList.toggle('on', on && this.input.usingTouch);
+    this.driving = on;
+    this.root.classList.toggle('touch-active', on && this.input.usingTouch);
+    if (!on) this.release();
   }
 }

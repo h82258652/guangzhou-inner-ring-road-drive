@@ -73,6 +73,9 @@ export class Menu {
   showMain() {
     const o = this.settings.options;
     const race = o.mode === 'race';
+    const body = this.el.querySelector('.main-body');
+    const expanded = body?.querySelector('details')?.open;
+    const scroll = body?.scrollTop ?? 0;
     // races start from a grid on the main line
     const starts = startPoints(this.net, o.line, race);
     if (!starts.find((s) => s.id === o.start)) o.start = starts[0].id;
@@ -80,7 +83,7 @@ export class Menu {
     const exits = this.net.exits.filter((x) => x.line === o.line && x.code).sort((a, b) => Number(a.code.slice(1)) - Number(b.code.slice(1)));
     if (!exits.find((x) => x.code === o.destination)) o.destination = exits[Math.min(6, exits.length - 1)]?.code ?? '';
     this.el.innerHTML = `
-      <div class="card">
+      <div class="card main-card"><div class="main-body">
         <h1><span class="shield">环</span>广州内环路</h1>
         <div class="tagline">基于 OpenStreetMap 真实数据还原的内环路驾驶模拟。<br/>A线逆时针 · B线顺时针 · 全长约 23.4 km · 限速 60 km/h</div>
         <div class="field"><label>线路</label>${seg('line', o.line, [
@@ -119,17 +122,6 @@ export class Menu {
         <div class="field ${o.mode === 'trip' ? '' : 'hidden'}" data-dest><label>终点出口</label><select data-name="destination">${exits
           .map((x) => `<option value="${x.code}" ${x.code === o.destination ? 'selected' : ''}>${x.code} ${escapeHtml(x.names.join(' / '))}${x.side === 'left' ? '（左侧出口）' : ''}</option>`)
           .join('')}</select></div>
-        <div class="field"><label>时间</label>${seg('time', o.time, [
-          ['dawn', '清晨'],
-          ['day', '白天'],
-          ['dusk', '黄昏'],
-          ['night', '夜晚'],
-        ])}</div>
-        <div class="field"><label>天气</label>${seg('weather', o.weather, [
-          ['clear', '晴'],
-          ['cloudy', '阴'],
-          ['rain', '雨'],
-        ])}</div>
         <div class="field"><label>车流</label>${seg('traffic', o.traffic, [
           ['none', '无'],
           ['sparse', '稀疏'],
@@ -142,21 +134,44 @@ export class Menu {
           ['suv', 'SUV'],
           ['ebike', '电鸡'],
         ])}</div>
-        <div class="field"><label title="低画质会减少城市建筑数量（刷新页面后生效）">画质</label>${seg('quality', this.settings.quality, [
-          ['low', '低'],
-          ['medium', '中'],
-          ['high', '高'],
-        ])}</div>
-        <button class="primary" data-act="start">${race ? '开 始 比 赛' : '开 始 驾 驶'}</button>
-        <div class="row"><button class="ghost" data-act="help">操作说明</button></div>
+        <details ${expanded ? 'open' : ''}>
+          <summary>时间、天气与画质<span></span></summary>
+          <div class="field"><label>时间</label>${seg('time', o.time, [
+            ['dawn', '清晨'],
+            ['day', '白天'],
+            ['dusk', '黄昏'],
+            ['night', '夜晚'],
+          ])}</div>
+          <div class="field"><label>天气</label>${seg('weather', o.weather, [
+            ['clear', '晴'],
+            ['cloudy', '阴'],
+            ['rain', '雨'],
+          ])}</div>
+          <div class="field"><label title="低画质会减少城市建筑数量（刷新页面后生效）">画质</label>${seg('quality', this.settings.quality, [
+            ['low', '低'],
+            ['medium', '中'],
+            ['high', '高'],
+          ])}</div>
+        </details>
         <div class="credits">地图数据 © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> 贡献者（ODbL）· 纹理 Poly Haven（CC0）· 高程 AWS Terrain Tiles · 本游戏为 GPL-3.0 开源项目，场景为近似还原，请勿用于实际导航。</div>
+      </div>
+      <div class="main-actions">
+        <button class="primary" data-act="start">${race ? '开始比赛' : '开始驾驶'}</button>
+        <button class="ghost" data-act="help">操作说明</button>
+      </div>
       </div>`;
     this.el.classList.remove('hidden');
     this.wire();
+    this.el.querySelector('.main-body')!.scrollTop = scroll;
   }
 
   private wire() {
     const o = this.settings.options;
+    const details = this.el.querySelector('details')!;
+    const summarize = () => {
+      details.querySelector('summary span')!.textContent = Array.from(details.querySelectorAll('button.on'), (b) => b.textContent).join(' · ');
+    };
+    summarize();
     this.el.querySelectorAll<HTMLDivElement>('.seg').forEach((segEl) => {
       const name = segEl.dataset.name!;
       segEl.querySelectorAll<HTMLButtonElement>('button').forEach((b) =>
@@ -171,6 +186,7 @@ export class Menu {
           if (name === 'line' || name === 'mode' || (name === 'car' && o.mode === 'race')) this.showMain();
           else {
             segEl.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+            if (details.contains(b)) summarize();
           }
         }),
       );
@@ -194,12 +210,13 @@ export class Menu {
       <kbd>Q</kbd>/<kbd>E</kbd> 左/右转向灯（变道前请打灯）　<kbd>X</kbd> 双闪<br/>
       <kbd>C</kbd> 切换视角　<kbd>V</kbd> 回头看　<kbd>L</kbd> 大灯　<kbd>B</kbd> 喇叭<br/>
       <kbd>M</kbd> 全图　<kbd>R</kbd> 回到车道　<kbd>Esc</kbd> 暂停<br/>
-      支持手柄（RT 油门 / LT 刹车 / 左摇杆转向 / A 或 RB 氮气）和触屏。<br/><br/>
+      支持手柄（RT 油门 / LT 刹车 / 左摇杆转向 / A 或 RB 氮气）。触屏左侧滑动转向、点按左右转向灯，右侧控制油门、刹车和氮气，右上角切换视角、复位或暂停。<br/><br/>
+      <b>行程导航</b>：沿地图上的青色路线行驶。临近出口时，黄条标出当前车道，青色箭头标出推荐车道。直箭头表示留在主线，错过出口后会重新规划。<br/><br/>
       <b>氮气</b>：速度表左侧的 N₂ 槽随时间慢慢恢复；超车、擦身而过（不碰到对方）、紧跟前车吃尾流都能额外补充。
       槽内至少要有一小截才能点燃，用光后需松开按键再按。<br/><br/>
       <b>拟真规则</b>：内环路限速 60 km/h，弯道与匝道 30–40 km/h；沿线设有定点测速与区间测速；
       驶过导流线、压实线变道、碰撞护栏都会被记录。部分出入口位于<b>左侧</b>，请留意指路标志。
-      驶入出口匝道到达地面道路即完成行程，可选择换线继续。<br/><br/>
+      从指定出口驶至地面道路即完成行程；选择 A12 或 B4 时，需通过东濠涌高架并在另一端汇回主线。<br/><br/>
       <b>竞速模式</b>：与 AI 车手在内环路上比赛，无视一切交通法规（不限速、不拍照、不记违章），
       车辆换上竞速调校。倒数结束后起步，先跑完赛程者胜；驶离主线可按 <kbd>R</kbd> 回到赛道。
       对手各有所长：<b>直线</b>（极速高、弯道弱）、<b>弯道</b>（抓地强、刹车晚）、<b>卡位</b>（你追上来时会变道挡路）、
